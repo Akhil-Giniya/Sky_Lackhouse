@@ -1,0 +1,13 @@
+=== SkyBlock Lakehouse v0.1.0 Baseline Report ===
+hot: integrity_check=ok, size_bytes=10940416
+  ah_sales: 2294
+  ah_supply_snapshots: 13866
+  bz_ticks: 132420
+  event_external: 63
+  event_mayor_states: 6
+catalog: integrity_check=ok, size_bytes=1241088
+  collector_heartbeats: 126
+  dim_items: 7723
+  dim_items_history: 5691
+  sqlite_sequence: 2
+  stream_state: 6

@@ -1,0 +1,11 @@
+[Unit]
+Description=SkyBlock Lakehouse Nightly DuckDB Parquet Compaction
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Documents/Data/skyblock-lakehouse
+EnvironmentFile=-%h/Documents/Data/skyblock-lakehouse/.env
+ExecStart=%h/Documents/Data/skyblock-lakehouse/.venv/bin/python scripts/compact_to_parquet.py
+StandardOutput=journal
+StandardError=journal
+

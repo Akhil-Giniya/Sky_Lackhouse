@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.duckdb_extensions/
+data/
+backups/
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.parquet
+*.zip

@@ -1,0 +1,18 @@
+[Unit]
+Description=SkyBlock Lakehouse Async Market Collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Documents/Data/skyblock-lakehouse
+EnvironmentFile=-%h/Documents/Data/skyblock-lakehouse/.env
+ExecStart=%h/Documents/Data/skyblock-lakehouse/.venv/bin/python -m collector.main
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
+
