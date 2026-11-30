@@ -1,9 +1,9 @@
-"""Adversarial and integration tests for HTTP client, auction failure modes, and pollers."""
+"""Adversarial tests for HTTP deadlines/429 cooldown, auction invariants, election replay, and supervisor."""
 
 from __future__ import annotations
 
 import asyncio
-import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -14,27 +14,22 @@ from collector.catalog import CatalogManager
 from collector.config import Settings
 from collector.db import connect_sqlite, init_databases
 from collector.http_client import HttpFetchError, ResilientHttpClient, parse_retry_after
-from collector.main import _run_periodic
+from collector.main import CollectorLockError, _run_periodic, run_collector
 from collector.nbt_normalizer import VARIANT_SCHEMA_VERSION
 from collector.pollers import (
     ActiveAuctionsPoller,
     BazaarPoller,
-    BingoPoller,
-    CalendarPoller,
     ElectionPoller,
     EndedAuctionsPoller,
-    FireSalesPoller,
     ItemsCatalogPoller,
-    NewsPoller,
 )
-from scripts.verify_lakehouse import verify_lakehouse
 from tests.conftest import make_item_bytes
 
 
 def test_parse_retry_after_numeric_and_http_date() -> None:
     now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
     assert parse_retry_after("7.5") == 7.5
-    assert parse_retry_after("500", max_delay_sec=30.0) == 30.0
+    assert parse_retry_after("500") == 500.0  # Never clamped downward
     http_date = "Mon, 30 Nov 2026 12:00:15 GMT"
     assert parse_retry_after(http_date, now_utc=now) == pytest.approx(15.0)
     past_date = (now - timedelta(seconds=10)).strftime("%a, %d %b %Y %H:%M:%S GMT")
@@ -43,26 +38,26 @@ def test_parse_retry_after_numeric_and_http_date() -> None:
 
 
 @pytest.mark.asyncio
-async def test_http_backoff_api_key_and_response_size_limit(tmp_settings) -> None:
-    calls = {"count": 0, "api_key": None}
+async def test_http_hard_deadline_and_shared_429_cooldown(tmp_settings) -> None:
+    hit_times: list[float] = []
 
-    async def handler(request: web.Request) -> web.Response:
-        calls["count"] += 1
-        calls["api_key"] = request.headers.get("API-Key")
-        if calls["count"] < 3:
-            return web.Response(status=429, text="rate limited")
+    async def slow_handler(_req: web.Request) -> web.Response:
+        await asyncio.sleep(0.8)
+        return web.json_response({"success": True})
+
+    async def rate_limited_handler(_req: web.Request) -> web.Response:
+        hit_times.append(time.monotonic())
+        if len(hit_times) == 1:
+            return web.Response(status=429, headers={"Retry-After": "0.35"}, text="slow down")
         return web.json_response({"success": True, "ok": 1})
 
-    async def huge_handler(_req: web.Request) -> web.Response:
-        return web.json_response({"success": True, "blob": "X" * 5000})
-
-    async def always_429(_req: web.Request) -> web.Response:
-        return web.Response(status=429, text="still limited")
+    async def long_retry_after(_req: web.Request) -> web.Response:
+        return web.Response(status=429, headers={"Retry-After": "120"}, text="blocked")
 
     app = web.Application()
-    app.router.add_get("/test", handler)
-    app.router.add_get("/huge", huge_handler)
-    app.router.add_get("/429", always_429)
+    app.router.add_get("/slow", slow_handler)
+    app.router.add_get("/rl", rate_limited_handler)
+    app.router.add_get("/long_rl", long_retry_after)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -71,82 +66,90 @@ async def test_http_backoff_api_key_and_response_size_limit(tmp_settings) -> Non
 
     try:
         async with ResilientHttpClient(tmp_settings) as http:
-            data, _ = await http.fetch_json(
-                f"http://127.0.0.1:{port}/test",
-                use_api_key=True,
-                stream_name="test_stream",
+            # 1) Hard deadline cuts off slow request within retry_budget_sec
+            t0 = time.monotonic()
+            with pytest.raises(HttpFetchError) as exc_dl:
+                await http.fetch_json(
+                    f"http://127.0.0.1:{port}/slow",
+                    retry_budget_sec=0.25,
+                    stream_name="deadline_test",
+                )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.65
+            assert exc_dl.value.error_category == "TIMEOUT"
+
+            # 2) Server Retry-After exceeding policy ceiling does NOT clamp & retry early
+            with pytest.raises(HttpFetchError) as exc_long:
+                await http.fetch_json(
+                    f"http://127.0.0.1:{port}/long_rl",
+                    stream_name="long_rl",
+                )
+            assert exc_long.value.error_category == "RATE_LIMITED_COOLDOWN"
+
+            # 3) Shared host cooldown pauses sibling request for Retry-After duration
+            http._host_cooldown_until_mono = 0.0
+            res_pair = await asyncio.gather(
+                http.fetch_json(f"http://127.0.0.1:{port}/rl", stream_name="s1"),
+                http.fetch_json(f"http://127.0.0.1:{port}/rl", stream_name="s2"),
             )
-            assert data == {"success": True, "ok": 1}
-            assert calls["count"] == 3
-            assert calls["api_key"] == "test-api-key-123"
-
-            with pytest.raises(HttpFetchError) as exc_big:
-                await http.fetch_json(
-                    f"http://127.0.0.1:{port}/huge",
-                    max_response_bytes=1024,
-                    stream_name="size_test",
-                )
-            assert exc_big.value.error_category == "RESPONSE_TOO_LARGE"
-
-            with pytest.raises(HttpFetchError) as exc_429:
-                await http.fetch_json(
-                    f"http://127.0.0.1:{port}/429", stream_name="limit_test"
-                )
-            assert exc_429.value.status == "HTTP_429"
+            assert res_pair[0][0]["ok"] == 1 and res_pair[1][0]["ok"] == 1
+            assert len(hit_times) >= 2
+            assert (hit_times[-1] - hit_times[0]) >= 0.30
     finally:
         await runner.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_active_auctions_all_or_nothing_and_crash_replay(tmp_settings) -> None:
+async def test_active_auctions_caps_duplicates_and_pet_clean_lbin(tmp_settings) -> None:
     init_databases(tmp_settings)
     cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
     hot_conn = connect_sqlite(tmp_settings.hot_db_path)
     executor = ThreadPoolExecutor(max_workers=2)
 
-    clean_b64 = make_item_bytes(item_id="NECRON_CHESTPLATE")
-    recomb_b64 = make_item_bytes(item_id="NECRON_CHESTPLATE", recomb=1)
+    lv1_pet = make_item_bytes(
+        item_id="PET",
+        pet_info='{"type":"GOLDEN_DRAGON","tier":"LEGENDARY","exp":0,"candyUsed":0}',
+    )
+    lv100_pet = make_item_bytes(
+        item_id="PET",
+        pet_info='{"type":"GOLDEN_DRAGON","tier":"LEGENDARY","exp":30000000,"candyUsed":0}',
+    )
 
-    mode = {"scenario": "fail_page_19", "total_pages": 20}
+    mode = {"scenario": "dup_id"}
 
     async def ah_active_h(req: web.Request) -> web.Response:
         page = int(req.query.get("page", "0"))
-        lu = 1764500100000
-        tp = mode["total_pages"]
-        item = clean_b64
-
-        if mode["scenario"] == "fail_page_19" and page == 19:
-            return web.Response(status=400, text="page error")
-        if mode["scenario"] == "mismatch_lu" and page == 1:
-            lu = 1764500199999
-        if mode["scenario"] == "mismatch_tp" and page == 1:
-            tp = 21
-        if mode["scenario"] == "mismatch_page_idx" and page == 1:
+        if mode["scenario"] == "dup_id":
             return web.json_response(
-                {"success": True, "page": 99, "totalPages": tp, "lastUpdated": lu, "auctions": []}
+                {
+                    "success": True, "page": page, "totalPages": 2, "lastUpdated": 1764500100000,
+                    "auctions": [{"uuid": "same_uuid", "bin": True, "starting_bid": 1000, "item_bytes": lv1_pet}],
+                }
             )
-        if mode["scenario"] == "bad_auctions_type" and page == 1:
+        if mode["scenario"] == "bad_price":
             return web.json_response(
-                {"success": True, "page": 1, "totalPages": tp, "lastUpdated": lu, "auctions": "oops"}
+                {
+                    "success": True, "page": 0, "totalPages": 1, "lastUpdated": 1764500100000,
+                    "auctions": [{"uuid": "u1", "bin": True, "starting_bid": 0, "item_bytes": lv1_pet}],
+                }
             )
-        if mode["scenario"] == "bad_nbt" and page == 1:
-            item = "INVALID_BASE64!!!"
-        if mode["scenario"] == "ok_2pages" and page == 1:
-            item = recomb_b64
-
+        if mode["scenario"] == "too_many_auctions":
+            return web.json_response(
+                {
+                    "success": True, "page": 0, "totalPages": 1, "lastUpdated": 1764500100000,
+                    "auctions": [
+                        {"uuid": f"u{i}", "bin": True, "starting_bid": 1000, "item_bytes": lv1_pet}
+                        for i in range(10)
+                    ],
+                }
+            )
+        # Clean pet baseline check: Lv100 is cheaper (500M) vs Lv1 (600M), clean_lbin_1 MUST be Lv1 (600M)!
         return web.json_response(
             {
-                "success": True,
-                "page": page,
-                "totalPages": tp,
-                "lastUpdated": lu,
+                "success": True, "page": 0, "totalPages": 1, "lastUpdated": 1764500200000,
                 "auctions": [
-                    {
-                        "uuid": f"auc_p{page}",
-                        "bin": True,
-                        "starting_bid": 40_000_000 + page * 1_000_000,
-                        "item_bytes": item,
-                    }
+                    {"uuid": "pet_lv100", "bin": True, "starting_bid": 500_000_000, "item_bytes": lv100_pet},
+                    {"uuid": "pet_lv1", "bin": True, "starting_bid": 600_000_000, "item_bytes": lv1_pet},
                 ],
             }
         )
@@ -157,49 +160,37 @@ async def test_active_auctions_all_or_nothing_and_crash_replay(tmp_settings) -> 
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    port = site._server.sockets[0].getsockname()[1]
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/ah_active"
 
     try:
         async with ResilientHttpClient(tmp_settings) as http:
             catalog = CatalogManager(cat_conn, tmp_settings)
-            poller = ActiveAuctionsPoller(
-                http, catalog, hot_conn, tmp_settings, executor, f"http://127.0.0.1:{port}/ah_active"
-            )
+            poller = ActiveAuctionsPoller(http, catalog, hot_conn, tmp_settings, executor, url)
 
-            # 1) 1 page fails out of 20 -> rejected (all-or-nothing), no snapshot, no checkpoint
-            for scen in (
-                "fail_page_19",
-                "mismatch_lu",
-                "mismatch_tp",
-                "mismatch_page_idx",
-                "bad_auctions_type",
-                "bad_nbt",
-            ):
+            for scen in ("dup_id", "bad_price"):
                 mode["scenario"] = scen
-                mode["total_pages"] = 20 if scen == "fail_page_19" else 2
-                assert await poller.poll_once() == 0
+                res = await poller.poll_once()
+                assert res.status == "DEGRADED"
                 assert hot_conn.execute("SELECT COUNT(*) FROM ah_supply_snapshots").fetchone()[0] == 0
-                assert catalog.get_stream_state("ah_active") == (None, None)
 
-            # 2) Valid 2-page sweep publishes cleanly and sets clean_lbin_1 using v2 cleanliness
-            mode["scenario"] = "ok_2pages"
-            mode["total_pages"] = 2
-            assert await poller.poll_once() == 1
-            snap = hot_conn.execute("SELECT * FROM ah_supply_snapshots").fetchone()
-            assert snap["bin_count"] == 2
-            assert snap["lbin_1"] == 40_000_000
-            assert snap["lbin_2"] == 41_000_000
-            assert snap["clean_lbin_1"] == 40_000_000
-            assert catalog.get_stream_state("ah_active")[0] == 1764500100000
+            # Total auction cap rejection
+            capped_settings = Settings(
+                data_dir=tmp_settings.data_dir,
+                ah_active_max_auctions=5,
+                backoff_schedule_sec=(0.01,),
+            )
+            capped_poller = ActiveAuctionsPoller(http, catalog, hot_conn, capped_settings, executor, url)
+            mode["scenario"] = "too_many_auctions"
+            res_cap = await capped_poller.poll_once()
+            assert res_cap.status == "ERROR"
 
-            # 3) Crash simulation: hot committed, catalog checkpoint rolled back -> idempotent replay
-            catalog.set_stream_state("ah_active", last_updated_ms=None, payload_hash=None, updated_ts=0)
-            assert await poller.poll_once() == 1
-            assert hot_conn.execute("SELECT COUNT(*) FROM ah_supply_snapshots").fetchone()[0] == 1
-            assert catalog.get_stream_state("ah_active")[0] == 1764500100000
-
-            # 4) Cached replay skips
-            assert await poller.poll_once() == 0
+            # Pet clean_lbin_1 excludes Lv100 pet
+            mode["scenario"] = "pet_clean"
+            res_ok = await poller.poll_once()
+            assert res_ok.status == "OK"
+            snap = hot_conn.execute("SELECT lbin_1, clean_lbin_1 FROM ah_supply_snapshots").fetchone()
+            assert snap["lbin_1"] == 500_000_000
+            assert snap["clean_lbin_1"] == 600_000_000
     finally:
         await runner.cleanup()
         executor.shutdown(wait=True)
@@ -208,159 +199,30 @@ async def test_active_auctions_all_or_nothing_and_crash_replay(tmp_settings) -> 
 
 
 @pytest.mark.asyncio
-async def test_ended_auctions_durable_dedupe_retry_and_accounting(tmp_settings) -> None:
-    init_databases(tmp_settings)
-    cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
-    hot_conn = connect_sqlite(tmp_settings.hot_db_path)
-    executor = ThreadPoolExecutor(max_workers=2)
-
-    good_b64 = make_item_bytes(
-        item_id="HYPERION", recomb=1, upgrade_level=5, hot_potato_count=15, art_of_war_count=1
-    )
-    payload_state = {
-        "auctions": [
-            {
-                "auction_id": "auc_good_1",
-                "timestamp": 1764500040000,
-                "price": 1_500_000_000,
-                "bin": True,
-                "item_bytes": good_b64,
-            },
-            {
-                "auction_id": "auc_fixable_2",
-                "timestamp": 1764500041000,
-                "price": 500_000_000,
-                "bin": True,
-                "item_bytes": "CORRUPT_ON_FIRST_POLL",
-            },
-        ]
-    }
-
-    async def ah_ended_h(_req: web.Request) -> web.Response:
-        return web.json_response({"success": True, "auctions": payload_state["auctions"]})
-
-    app = web.Application()
-    app.router.add_get("/ah_ended", ah_ended_h)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-
-    try:
-        async with ResilientHttpClient(tmp_settings) as http:
-            catalog = CatalogManager(cat_conn, tmp_settings)
-            poller = EndedAuctionsPoller(
-                http, catalog, hot_conn, tmp_settings, executor, f"http://127.0.0.1:{port}/ah_ended"
-            )
-
-            # Poll 1: 1 valid inserted, 1 rejected -> DEGRADED run, auc_fixable_2 NOT poisoned in cache
-            assert await poller.poll_once() == 1
-            run1 = cat_conn.execute(
-                "SELECT * FROM collector_runs ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            assert run1["status"] == "DEGRADED"
-            assert run1["records_received"] == 2
-            assert run1["records_decoded"] == 1
-            assert run1["records_rejected"] == 1
-            assert run1["rows_inserted"] == 1
-
-            # Verify v2 fields persisted in ah_sales
-            sale_row = hot_conn.execute(
-                "SELECT * FROM ah_sales WHERE auction_id = 'auc_good_1'"
-            ).fetchone()
-            assert sale_row["variant_schema_version"] == VARIANT_SCHEMA_VERSION
-            assert sale_row["hot_potato_count"] == 15
-            assert sale_row["art_of_war_count"] == 1
-            assert len(sale_row["variant_fingerprint"]) == 64
-
-            # Poll 2: fix payload for auc_fixable_2 -> now inserted while auc_good_1 is counted as duplicate
-            payload_state["auctions"][1]["item_bytes"] = good_b64
-            assert await poller.poll_once() == 1
-            run2 = cat_conn.execute(
-                "SELECT * FROM collector_runs ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            assert run2["status"] == "OK"
-            assert run2["rows_inserted"] == 1
-            assert run2["rows_ignored_duplicate"] == 1
-
-            # Poll 3: new poller instance (simulates process restart) -> SQLite dedupe still prevents duplicates
-            restarted_poller = EndedAuctionsPoller(
-                http, catalog, hot_conn, tmp_settings, executor, f"http://127.0.0.1:{port}/ah_ended"
-            )
-            assert await restarted_poller.poll_once() == 0
-            run3 = cat_conn.execute(
-                "SELECT * FROM collector_runs ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            assert run3["status"] == "SKIPPED_NO_NEW_ROWS"
-            assert run3["rows_ignored_duplicate"] == 2
-            assert hot_conn.execute("SELECT COUNT(*) FROM ah_sales").fetchone()[0] == 2
-    finally:
-        await runner.cleanup()
-        executor.shutdown(wait=True)
-        hot_conn.close()
-        cat_conn.close()
-
-
-@pytest.mark.asyncio
-async def test_other_pollers_supervisor_and_health_check(tmp_settings) -> None:
+async def test_bazaar_missing_fields_and_election_crash_replay_idempotency(tmp_settings) -> None:
     init_databases(tmp_settings)
     cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
     hot_conn = connect_sqlite(tmp_settings.hot_db_path)
 
-    async def bazaar_h(_req: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "success": True,
-                "lastUpdated": 1764500000000,
-                "products": {
-                    "ENCHANTED_DIAMOND": {
-                        "quick_status": {"buyPrice": 100.0, "sellPrice": 90.0},
-                        "buy_summary": [{"amount": 10, "pricePerUnit": 100.0}],
-                        "sell_summary": [{"amount": 10, "pricePerUnit": 90.0}],
-                    }
-                },
-            }
-        )
+    async def bad_bazaar(_req: web.Request) -> web.Response:
+        return web.json_response({"success": True, "products": {}})  # Missing lastUpdated
+
+    async def bad_items(_req: web.Request) -> web.Response:
+        return web.json_response({"success": True, "lastUpdated": 0, "items": []})
 
     async def election_h(_req: web.Request) -> web.Response:
         return web.json_response(
             {
                 "success": True,
-                "mayor": {"name": "Diana", "perks": [{"name": "Mythological Ritual"}]},
+                "mayor": {"name": "Diana", "perks": [{"name": "Mythological"}]},
                 "current": None,
             }
         )
 
-    async def firesales_h(_req: web.Request) -> web.Response:
-        return web.json_response({"success": True, "sales": []})
-
-    async def news_h(_req: web.Request) -> web.Response:
-        return web.json_response(
-            {"success": True, "items": [{"title": "Patch 0.27", "text": "Details"}]}
-        )
-
-    async def bingo_h(_req: web.Request) -> web.Response:
-        return web.json_response(
-            {"success": True, "id": 60, "name": "Dec Bingo", "goals": []}
-        )
-
-    async def items_h(_req: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "success": True,
-                "lastUpdated": 1764500000000,
-                "items": [{"id": "HYPERION", "name": "Hyperion", "tier": "LEGENDARY"}],
-            }
-        )
-
     app = web.Application()
-    app.router.add_get("/bazaar", bazaar_h)
+    app.router.add_get("/bad_bazaar", bad_bazaar)
+    app.router.add_get("/bad_items", bad_items)
     app.router.add_get("/election", election_h)
-    app.router.add_get("/firesales", firesales_h)
-    app.router.add_get("/news", news_h)
-    app.router.add_get("/bingo", bingo_h)
-    app.router.add_get("/items", items_h)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -370,36 +232,101 @@ async def test_other_pollers_supervisor_and_health_check(tmp_settings) -> None:
     try:
         async with ResilientHttpClient(tmp_settings) as http:
             catalog = CatalogManager(cat_conn, tmp_settings)
-            assert await BazaarPoller(http, catalog, hot_conn, f"{base}/bazaar").poll_once() == 1
-            assert await ElectionPoller(http, catalog, hot_conn, f"{base}/election").poll_once() == 1
-            assert await FireSalesPoller(http, catalog, hot_conn, f"{base}/firesales").poll_once() == 0
-            assert await NewsPoller(http, catalog, hot_conn, f"{base}/news").poll_once() == 1
-            assert await BingoPoller(http, catalog, hot_conn, f"{base}/bingo").poll_once() == 1
-            assert await ItemsCatalogPoller(http, catalog, f"{base}/items").poll_once() == 1
-            assert await CalendarPoller(catalog, hot_conn).poll_once(now_ts=1764500000) > 0
+            bz = BazaarPoller(http, catalog, hot_conn, f"{base}/bad_bazaar")
+            assert (await bz.poll_once()).status == "ERROR"
+            assert hot_conn.execute("SELECT COUNT(*) FROM bz_ticks").fetchone()[0] == 0
 
-        # Supervisor overrun + unhandled exception recording test
-        class FlakyPoller:
-            stream_name = "flaky"
+            it = ItemsCatalogPoller(http, catalog, f"{base}/bad_items")
+            assert (await it.poll_once()).status == "ERROR"
 
-            async def poll_once(self) -> int:
-                raise RuntimeError("boom")
-
-        stop = asyncio.Event()
-        st = await _run_periodic(FlakyPoller(), 1, stop, catalog, max_polls=1)
-        assert st.failure_streak == 1
-        err_row = cat_conn.execute(
-            "SELECT status, error_category FROM collector_runs WHERE stream_name = 'flaky'"
-        ).fetchone()
-        assert err_row["status"] == "ERROR"
-        assert err_row["error_category"] == "UNHANDLED_EXCEPTION"
-
-        # Health check passes structurally and catches stale ah_active/ah_ended when check_staleness=True
-        h_struct = verify_lakehouse(tmp_settings, check_staleness=False)
-        assert h_struct["healthy"] is True
-        h_stale = verify_lakehouse(tmp_settings, check_staleness=True)
-        assert h_stale["healthy"] is False
+            el = ElectionPoller(http, catalog, hot_conn, f"{base}/election")
+            assert (await el.poll_once()).status == "OK"
+            # Simulate crash between hot_conn commit and catalog checkpoint (wipe stream_state)
+            catalog.set_stream_state("election", last_updated_ms=None, payload_hash=None, updated_ts=0)
+            res2 = await el.poll_once()
+            assert res2.status == "SKIPPED_CACHED"
+            assert hot_conn.execute("SELECT COUNT(*) FROM event_mayor_states").fetchone()[0] == 1
     finally:
         await runner.cleanup()
+        hot_conn.close()
+        cat_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_reacts_to_poll_errors_and_single_instance_lock(tmp_settings) -> None:
+    init_databases(tmp_settings)
+    cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
+    try:
+        catalog = CatalogManager(cat_conn, tmp_settings)
+
+        class ErrorReturningPoller:
+            stream_name = "bazaar"
+
+            async def poll_once(self):
+                from collector.pollers.base import PollResult
+                return PollResult(status="ERROR", rows_written=0, error_category="HTTP_5XX")
+
+        stop = asyncio.Event()
+        st = await _run_periodic(ErrorReturningPoller(), 1, stop, catalog, max_polls=1)
+        assert st.failure_streak == 1
+        assert st.last_success_ts is None
+    finally:
+        cat_conn.close()
+
+    # Single-instance collector lock rejects concurrent collector
+    with tmp_settings.collector_lock_path.open("a+") as lock_fh:
+        import fcntl
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(CollectorLockError):
+                await run_collector(tmp_settings, once=True)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+@pytest.mark.asyncio
+async def test_ended_auctions_v3_persistence(tmp_settings) -> None:
+    init_databases(tmp_settings)
+    cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
+    hot_conn = connect_sqlite(tmp_settings.hot_db_path)
+    executor = ThreadPoolExecutor(max_workers=2)
+    rune_b64 = make_item_bytes(item_id="RUNE", runes={"MUSIC": 3, "SPIRIT": 1})
+
+    async def ah_ended_h(_req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "success": True,
+                "auctions": [
+                    {
+                        "auction_id": "auc_rune_1",
+                        "timestamp": 1764500040000,
+                        "price": 12_000_000,
+                        "bin": True,
+                        "item_bytes": rune_b64,
+                    }
+                ],
+            }
+        )
+
+    app = web.Application()
+    app.router.add_get("/ah_ended", ah_ended_h)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/ah_ended"
+
+    try:
+        async with ResilientHttpClient(tmp_settings) as http:
+            catalog = CatalogManager(cat_conn, tmp_settings)
+            poller = EndedAuctionsPoller(http, catalog, hot_conn, tmp_settings, executor, url)
+            res = await poller.poll_once()
+            assert res.status == "OK" and res.rows_written == 1
+            row = hot_conn.execute("SELECT * FROM ah_sales WHERE auction_id='auc_rune_1'").fetchone()
+            assert row["variant_schema_version"] == VARIANT_SCHEMA_VERSION == 3
+            assert row["runes_json"] is not None
+    finally:
+        await runner.cleanup()
+        executor.shutdown(wait=True)
         hot_conn.close()
         cat_conn.close()

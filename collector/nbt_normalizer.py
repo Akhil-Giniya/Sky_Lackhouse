@@ -1,4 +1,4 @@
-"""Canonical Auction House NBT normalizer (v2 variant identity) with bounded decompression."""
+"""Canonical Auction House NBT normalizer (v3 variant identity) with strict bounds."""
 
 from __future__ import annotations
 
@@ -19,13 +19,12 @@ import nbtlib
 import orjson
 import xxhash
 
-VARIANT_SCHEMA_VERSION = 2
-PARSER_VERSION = "0.2.0"
+VARIANT_SCHEMA_VERSION = 3
+PARSER_VERSION = "0.2.1"
 
 DEFAULT_MAX_COMPRESSED_BYTES = 512 * 1024
 DEFAULT_MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024
 
-# Cumulative SkyBlock pet XP increments (offset by rarity).
 _PET_XP_LEVELS: tuple[int, ...] = (
     100, 110, 120, 130, 145, 160, 175, 190, 210, 230,
     250, 275, 300, 330, 360, 400, 440, 490, 540, 600,
@@ -83,10 +82,50 @@ class NormalizedItem:
     enchants_json: str | None
     attributes_json: str | None
     gems_json: str | None
+    runes_json: str | None
+    uncompressed_bytes: int = 0
 
     @property
     def is_clean_variant(self) -> bool:
-        """True only when no upgrades, enchants, gems, reforges, skins, or pet items exist."""
+        """Item-family-aware cleanliness predicate for clean_lbin_1 baselines.
+
+        - Pets (`PET:*`): clean only at level 1 with 0 candy, no held item, no skin, no recomb.
+        - Books (`BOOK:*` / `ENCHANTED_BOOK`): base book enchant only (no recomb/skin/other mods).
+        - Runes (`RUNE:*` / `RUNE`): base rune only (no recomb/stars/skin/other mods).
+        - Standard gear/items: zero upgrades, enchants, gems, runes, reforges, attributes, skins.
+        """
+        if self.item_id.startswith("PET:"):
+            return (
+                self.pet_level == 1
+                and (self.pet_candy_used is None or self.pet_candy_used == 0)
+                and self.pet_held_item is None
+                and self.skin is None
+                and self.recomb == 0
+            )
+        if self.item_id.startswith("BOOK:") or self.item_id == "ENCHANTED_BOOK":
+            return (
+                self.recomb == 0
+                and self.stars == 0
+                and self.hot_potato_count == 0
+                and self.art_of_war_count == 0
+                and self.reforge is None
+                and self.skin is None
+                and self.attributes_json is None
+                and self.gems_json is None
+                and self.runes_json is None
+            )
+        if self.item_id.startswith("RUNE:") or self.item_id == "RUNE":
+            return (
+                self.recomb == 0
+                and self.stars == 0
+                and self.hot_potato_count == 0
+                and self.art_of_war_count == 0
+                and self.reforge is None
+                and self.skin is None
+                and self.enchants_json is None
+                and self.attributes_json is None
+                and self.gems_json is None
+            )
         return (
             self.recomb == 0
             and self.stars == 0
@@ -97,8 +136,7 @@ class NormalizedItem:
             and self.enchants_json is None
             and self.attributes_json is None
             and self.gems_json is None
-            and (self.pet_candy_used is None or self.pet_candy_used == 0)
-            and self.pet_held_item is None
+            and self.runes_json is None
         )
 
 
@@ -140,12 +178,19 @@ def _nbt_to_python(value: Any) -> Any:
     return str(value)
 
 
-def _canonical_sorted_dict(data: Any) -> dict[str, Any] | None:
+def _canonical_sorted_dict(
+    data: Any, *, name: str = "map", max_entries: int = 64
+) -> dict[str, Any] | None:
     if not data:
         return None
     plain = _nbt_to_python(data)
     if not isinstance(plain, dict) or not plain:
         return None
+    if len(plain) > max_entries:
+        raise NbtParseError(
+            "INVALID_RANGE",
+            f"NBT compound '{name}' has {len(plain)} entries (max {max_entries})",
+        )
     return plain
 
 
@@ -153,6 +198,12 @@ def _dump_sorted_json(data: Any) -> str | None:
     if not data:
         return None
     return orjson.dumps(data, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+
+
+def _check_int_range(val: int, lo: int, hi: int, name: str) -> int:
+    if val < lo or val > hi:
+        raise NbtParseError("INVALID_RANGE", f"{name}={val} outside [{lo}, {hi}]")
+    return val
 
 
 def canonical_variant_payload(
@@ -165,13 +216,14 @@ def canonical_variant_payload(
     enchants: dict[str, Any] | None,
     attributes: dict[str, Any] | None,
     gems: dict[str, Any] | None,
+    runes: dict[str, Any] | None,
     hot_potato_count: int,
     art_of_war_count: int,
     pet_level: int | None,
     pet_candy_used: int | None,
     pet_held_item: str | None,
 ) -> dict[str, Any]:
-    """Build deterministic canonical v2 variant payload excluding auction-instance fields."""
+    """Build deterministic canonical v3 variant payload excluding auction-instance fields."""
     return {
         "schema": VARIANT_SCHEMA_VERSION,
         "item_id": item_id,
@@ -182,6 +234,7 @@ def canonical_variant_payload(
         "enchants": enchants,
         "attributes": attributes,
         "gems": gems,
+        "runes": runes,
         "hot_potato_count": int(hot_potato_count),
         "art_of_war_count": int(art_of_war_count),
         "pet_level": pet_level,
@@ -195,23 +248,38 @@ def _signed_xxh64_bytes(payload_bytes: bytes) -> int:
     return int(struct.unpack("<q", digest)[0])
 
 
-def _extract_b64_string(item_bytes: str | dict[str, Any]) -> str:
+def _extract_b64_string(item_bytes: str | dict[str, Any], max_b64_chars: int) -> str:
     if isinstance(item_bytes, dict):
         data = item_bytes.get("data")
         if not isinstance(data, str):
             raise NbtParseError("INVALID_TYPE", "item_bytes dict missing string 'data' field")
-        b64_str = data
+        raw_str = data
     elif isinstance(item_bytes, str):
-        b64_str = item_bytes
+        raw_str = item_bytes
     else:
         raise NbtParseError("INVALID_TYPE", f"Unsupported item_bytes type: {type(item_bytes).__name__}")
 
+    # Preflight character length check BEFORE normalizing/decoding
+    if len(raw_str) > max_b64_chars:
+        raise NbtParseError(
+            "BASE64_TOO_LARGE",
+            f"Base64 input length {len(raw_str)} exceeds preflight ceiling {max_b64_chars}",
+        )
+
+    b64_str = raw_str
     if "\\u" in b64_str:
         try:
             b64_str = json.loads(f'"{b64_str}"')
         except json.JSONDecodeError as exc:
             raise NbtParseError("INVALID_BASE64", f"Malformed unicode escape in item_bytes: {exc}") from exc
-    return "".join(b64_str.split())
+
+    compact = "".join(b64_str.split())
+    if len(compact) > max_b64_chars:
+        raise NbtParseError(
+            "BASE64_TOO_LARGE",
+            f"Normalized Base64 length {len(compact)} exceeds ceiling {max_b64_chars}",
+        )
+    return compact
 
 
 def _bounded_gzip_decompress(compressed: bytes, max_uncompressed_bytes: int) -> bytes:
@@ -224,7 +292,9 @@ def _bounded_gzip_decompress(compressed: bytes, max_uncompressed_bytes: int) -> 
 
     try:
         while offset < len(view):
-            chunk = decomp.decompress(view[offset : offset + step], max_uncompressed_bytes - total + 1)
+            chunk = decomp.decompress(
+                view[offset : offset + step], max_uncompressed_bytes - total + 1
+            )
             total += len(chunk)
             if total > max_uncompressed_bytes:
                 raise NbtParseError(
@@ -235,7 +305,6 @@ def _bounded_gzip_decompress(compressed: bytes, max_uncompressed_bytes: int) -> 
                 chunks.append(chunk)
             offset += step
             if decomp.unconsumed_tail:
-                # Hit max_length boundary inside decompress
                 raise NbtParseError(
                     "DECOMPRESSION_BOMB",
                     f"Uncompressed NBT exceeded ceiling of {max_uncompressed_bytes} bytes",
@@ -265,8 +334,9 @@ def parse_item_bytes(
     max_compressed_bytes: int = DEFAULT_MAX_COMPRESSED_BYTES,
     max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
 ) -> NormalizedItem:
-    """Decode Base64 -> bounded Gzip -> NBT and compute canonical v2 variant identity."""
-    b64_str = _extract_b64_string(item_bytes)
+    """Decode Base64 -> bounded Gzip -> NBT and compute canonical v3 variant identity."""
+    max_b64_chars = ((max_compressed_bytes + 2) // 3) * 4 + 4096
+    b64_str = _extract_b64_string(item_bytes, max_b64_chars=max_b64_chars)
     if not b64_str:
         raise NbtParseError("INVALID_BASE64", "Empty item_bytes string")
 
@@ -293,7 +363,7 @@ def parse_item_bytes(
         raise NbtParseError("INVALID_NBT_STRUCTURE", "NBT root missing non-empty 'i' list")
 
     root_item = items_list[0]
-    item_count = int(root_item.get("Count", 1) or 1)
+    item_count = _check_int_range(int(root_item.get("Count", 1) or 1), 1, 6400, "item_count")
     tag = root_item.get("tag")
     if tag is None:
         raise NbtParseError("INVALID_NBT_STRUCTURE", "NBT item missing 'tag' compound")
@@ -306,19 +376,30 @@ def parse_item_bytes(
     if not base_id:
         raise NbtParseError("INVALID_NBT_STRUCTURE", "ExtraAttributes missing 'id'")
 
-    enchants_plain = _canonical_sorted_dict(extra.get("enchantments"))
-    attributes_plain = _canonical_sorted_dict(extra.get("attributes"))
-    gems_plain = _canonical_sorted_dict(extra.get("gems"))
+    enchants_plain = _canonical_sorted_dict(extra.get("enchantments"), name="enchantments", max_entries=64)
+    attributes_plain = _canonical_sorted_dict(extra.get("attributes"), name="attributes", max_entries=32)
+    gems_plain = _canonical_sorted_dict(extra.get("gems"), name="gems", max_entries=64)
+    runes_plain = _canonical_sorted_dict(extra.get("runes"), name="runes", max_entries=16)
 
     enchants_json = _dump_sorted_json(enchants_plain)
     attributes_json = _dump_sorted_json(attributes_plain)
     gems_json = _dump_sorted_json(gems_plain)
+    runes_json = _dump_sorted_json(runes_plain)
 
     recomb = 1 if int(extra.get("rarity_upgrades", 0) or 0) > 0 else 0
-    stars = int(extra.get("upgrade_level", extra.get("dungeon_item_level", 0)) or 0)
+    stars = _check_int_range(
+        int(extra.get("upgrade_level", extra.get("dungeon_item_level", 0)) or 0),
+        0,
+        20,
+        "stars",
+    )
     reforge = str(extra["modifier"]).strip() if extra.get("modifier") else None
-    hot_potato_count = int(extra.get("hot_potato_count", 0) or 0)
-    art_of_war_count = int(extra.get("art_of_war_count", 0) or 0)
+    hot_potato_count = _check_int_range(
+        int(extra.get("hot_potato_count", 0) or 0), 0, 255, "hot_potato_count"
+    )
+    art_of_war_count = _check_int_range(
+        int(extra.get("art_of_war_count", 0) or 0), 0, 10, "art_of_war_count"
+    )
     skin = str(extra["skin"]).strip() if extra.get("skin") else None
 
     pet_level: int | None = None
@@ -343,7 +424,10 @@ def parse_item_bytes(
             pet_level = compute_pet_level(
                 float(pet_info.get("exp", 0.0) or 0.0), pet_tier, pet_type
             )
-        pet_candy_used = int(pet_info.get("candyUsed", 0) or 0)
+        pet_level = _check_int_range(pet_level, 1, 300, "pet_level")
+        pet_candy_used = _check_int_range(
+            int(pet_info.get("candyUsed", 0) or 0), 0, 100, "pet_candy_used"
+        )
         if pet_info.get("heldItem"):
             pet_held_item = str(pet_info["heldItem"]).strip() or None
         if skin is None and pet_info.get("skin"):
@@ -355,7 +439,6 @@ def parse_item_bytes(
         elif enchants_plain and len(enchants_plain) > 1:
             canonical_id = "BOOK:MIXED"
     elif base_id == "RUNE":
-        runes_plain = _canonical_sorted_dict(extra.get("runes"))
         if runes_plain and len(runes_plain) == 1:
             rune_name, rune_lvl = next(iter(runes_plain.items()))
             canonical_id = f"RUNE:{str(rune_name).upper()}:{int(rune_lvl)}"
@@ -377,6 +460,7 @@ def parse_item_bytes(
         enchants=enchants_plain,
         attributes=attributes_plain,
         gems=gems_plain,
+        runes=runes_plain,
         hot_potato_count=hot_potato_count,
         art_of_war_count=art_of_war_count,
         pet_level=pet_level,
@@ -406,7 +490,52 @@ def parse_item_bytes(
         enchants_json=enchants_json,
         attributes_json=attributes_json,
         gems_json=gems_json,
+        runes_json=runes_json,
+        uncompressed_bytes=len(raw_nbt),
     )
+
+
+def prune_dead_letter_files(
+    dead_letter_path: Path,
+    *,
+    retention_days: int = 30,
+    now_ts: int | None = None,
+) -> int:
+    """Prune expired rotated files and expired records inside the active dead-letter JSONL."""
+    now = now_ts if now_ts is not None else int(time.time())
+    cutoff = now - retention_days * 86400
+    removed = 0
+
+    with _DEAD_LETTER_LOCK:
+        for rotated in dead_letter_path.parent.glob(f"{dead_letter_path.name}.*"):
+            try:
+                if rotated.stat().st_mtime < cutoff:
+                    rotated.unlink()
+                    removed += 1
+            except OSError:
+                pass
+
+        if dead_letter_path.exists() and dead_letter_path.stat().st_size > 0:
+            kept: list[bytes] = []
+            dropped = 0
+            with dead_letter_path.open("rb") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = orjson.loads(line)
+                        if int(rec.get("ts", now)) >= cutoff:
+                            kept.append(line if line.endswith(b"\n") else line + b"\n")
+                        else:
+                            dropped += 1
+                    except Exception:
+                        kept.append(line if line.endswith(b"\n") else line + b"\n")
+            if dropped > 0:
+                tmp = dead_letter_path.with_suffix(".jsonl.tmp")
+                tmp.write_bytes(b"".join(kept))
+                tmp.replace(dead_letter_path)
+                removed += dropped
+    return removed
 
 
 def _rotate_dead_letter_if_needed(
@@ -450,7 +579,7 @@ def quarantine_nbt_error(
     retention_days: int = 30,
     inline_payload_max_bytes: int = 4096,
 ) -> None:
-    """Append bounded dead-letter JSONL record with rotation and metadata hashing."""
+    """Append bounded diagnostic dead-letter JSONL record with rotation and retention."""
     dead_letter_path.parent.mkdir(parents=True, exist_ok=True)
     now_ts = int(time.time())
     category = error.category if isinstance(error, NbtParseError) else type(error).__name__

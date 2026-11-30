@@ -13,3 +13,6 @@ backups/
 *.db-shm
 *.parquet
 *.zip
+*.egg-info/
+build/
+dist/

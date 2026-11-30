@@ -1,4 +1,4 @@
-"""Reference catalog manager, source provenance merging, dirty Parquet mirror, and run metrics."""
+"""Reference catalog manager: separated market vs metadata source, post-commit cache, mirror state."""
 
 from __future__ import annotations
 
@@ -20,8 +20,17 @@ logger = logging.getLogger(__name__)
 
 
 def merge_source(existing: str | None, incoming: str) -> str:
-    """Merge item source provenance consistently across all catalog write paths."""
+    """Merge observed market source provenance ('CATALOG', 'BZ', 'AH', 'BOTH').
+
+    'CATALOG' denotes metadata-only registration from /resources/skyblock/items and
+    does not imply observation on AH or BZ; seeing an actual BZ or AH observation
+    promotes 'CATALOG' -> 'BZ'/'AH', and seeing both BZ and AH promotes to 'BOTH'.
+    """
     if not existing:
+        return incoming
+    if incoming == "CATALOG":
+        return existing
+    if existing == "CATALOG":
         return incoming
     if existing == incoming or existing == "BOTH":
         return existing
@@ -32,6 +41,7 @@ def merge_source(existing: str | None, incoming: str) -> str:
 class _ItemSnapshot:
     item_key: int
     source: str
+    metadata_source: str | None
     display_name: str | None
     tier: str | None
     category: str | None
@@ -39,7 +49,7 @@ class _ItemSnapshot:
 
 
 class CatalogManager:
-    """Manages catalog.db mappings, versioned item metadata, mirror generations, and run telemetry."""
+    """Manages catalog.db mappings, versioned metadata, mirror generations, and run metrics."""
 
     def __init__(self, conn: sqlite3.Connection, settings: Settings) -> None:
         self.conn = conn
@@ -48,22 +58,25 @@ class CatalogManager:
         self._load_cache()
 
     def _load_cache(self) -> None:
-        self._items.clear()
         rows = self.conn.execute(
             """
-            SELECT item_key, item_id, source, display_name, tier, category, npc_sell_price
+            SELECT item_key, item_id, source, metadata_source,
+                   display_name, tier, category, npc_sell_price
             FROM dim_items
             """
         ).fetchall()
+        loaded: dict[str, _ItemSnapshot] = {}
         for row in rows:
-            self._items[str(row["item_id"])] = _ItemSnapshot(
+            loaded[str(row["item_id"])] = _ItemSnapshot(
                 item_key=int(row["item_key"]),
                 source=str(row["source"]),
+                metadata_source=row["metadata_source"],
                 display_name=row["display_name"],
                 tier=row["tier"],
                 category=row["category"],
                 npc_sell_price=row["npc_sell_price"],
             )
+        self._items = loaded
 
     def get_key(self, item_id: str) -> int | None:
         snap = self._items.get(item_id)
@@ -92,7 +105,7 @@ class CatalogManager:
         return int(row[0]), int(row[1])
 
     def ensure_items(self, item_ids: Iterable[str], source: str, now_ts: int) -> dict[str, int]:
-        """Ensure all item_ids exist in dim_items, merging source provenance."""
+        """Ensure all item_ids exist in dim_items, refreshing cache ONLY after commit."""
         unique_ids = list(dict.fromkeys(i for i in item_ids if i))
         to_insert: list[tuple[str, str, int, int]] = []
         to_update_source: list[tuple[str, int, str]] = []
@@ -128,6 +141,7 @@ class CatalogManager:
                     )
                 self._bump_generation_in_tx()
 
+            # Refresh in-memory cache strictly AFTER SQLite commit succeeds
             self._load_cache()
 
         return {item_id: self._items[item_id].item_key for item_id in unique_ids}
@@ -139,9 +153,9 @@ class CatalogManager:
         *,
         mirror_now: bool = True,
     ) -> int:
-        """Upsert /v2/resources/skyblock/items with source merging and full metadata history."""
+        """Upsert /v2/resources/skyblock/items without conflating market observation source."""
         changed_versions: list[
-            tuple[str, str, str | None, str | None, str | None, float | None]
+            tuple[str, str, str, str | None, str | None, str | None, float | None]
         ] = []
         upserts: list[tuple[Any, ...]] = []
 
@@ -157,13 +171,15 @@ class CatalogManager:
             npc_price = float(raw_npc) if raw_npc is not None else None
 
             existing = self._items.get(item_id_str)
-            merged_source = merge_source(existing.source if existing else None, "AH")
+            merged_source = merge_source(existing.source if existing else None, "CATALOG")
+            meta_src = "RESOURCES_ITEMS"
 
             if existing is None:
                 changed = True
             else:
                 changed = (
                     existing.source != merged_source
+                    or existing.metadata_source != meta_src
                     or existing.display_name != display_name
                     or existing.tier != tier
                     or existing.category != category
@@ -174,6 +190,7 @@ class CatalogManager:
                 (
                     item_id_str,
                     merged_source,
+                    meta_src,
                     display_name,
                     tier,
                     category,
@@ -184,7 +201,15 @@ class CatalogManager:
             )
             if changed:
                 changed_versions.append(
-                    (item_id_str, merged_source, display_name, tier, category, npc_price)
+                    (
+                        item_id_str,
+                        merged_source,
+                        meta_src,
+                        display_name,
+                        tier,
+                        category,
+                        npc_price,
+                    )
                 )
 
         if not upserts:
@@ -195,11 +220,12 @@ class CatalogManager:
                 self.conn.executemany(
                     """
                     INSERT INTO dim_items
-                        (item_id, source, display_name, tier, category, npc_sell_price,
-                         first_seen_ts, last_seen_ts)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (item_id, source, metadata_source, display_name, tier,
+                         category, npc_sell_price, first_seen_ts, last_seen_ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(item_id) DO UPDATE SET
                         source = excluded.source,
+                        metadata_source = excluded.metadata_source,
                         display_name = excluded.display_name,
                         tier = excluded.tier,
                         category = excluded.category,
@@ -208,31 +234,53 @@ class CatalogManager:
                     """,
                     upserts,
                 )
-                self._load_cache()
+                changed_ids = [row[0] for row in changed_versions]
+                key_map: dict[str, int] = {}
+                for idx in range(0, len(changed_ids), 500):
+                    chunk = changed_ids[idx : idx + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for r in self.conn.execute(
+                        f"SELECT item_id, item_key FROM dim_items WHERE item_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall():
+                        key_map[str(r[0])] = int(r[1])
+
                 history_rows = [
                     (
-                        self._items[item_id_str].item_key,
+                        key_map[item_id_str],
                         item_id_str,
                         src,
+                        meta_src,
                         display_name,
                         tier,
                         category,
                         npc_price,
                         now_ts,
                     )
-                    for item_id_str, src, display_name, tier, category, npc_price in changed_versions
+                    for (
+                        item_id_str,
+                        src,
+                        meta_src,
+                        display_name,
+                        tier,
+                        category,
+                        npc_price,
+                    ) in changed_versions
                 ]
                 self.conn.executemany(
                     """
                     INSERT INTO dim_items_history
-                        (item_key, item_id, source, display_name, tier, category, npc_sell_price, recorded_ts)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (item_key, item_id, source, metadata_source, display_name,
+                         tier, category, npc_sell_price, recorded_ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     history_rows,
                 )
                 self._bump_generation_in_tx()
+
+            # Refresh in-memory cache strictly AFTER commit
+            self._load_cache()
         else:
-            # Refresh last_seen_ts without bumping mirror generation when no metadata changed
             with write_tx(self.conn):
                 self.conn.executemany(
                     "UPDATE dim_items SET last_seen_ts = ? WHERE item_id = ?",
@@ -281,6 +329,7 @@ class CatalogManager:
                         CAST(item_key AS INTEGER) AS item_key,
                         item_id,
                         source,
+                        metadata_source,
                         display_name,
                         tier,
                         category,
@@ -359,24 +408,15 @@ class CatalogManager:
                 (stream_name, last_updated_ms, payload_hash, updated_ts),
             )
 
-    def record_heartbeat(
-        self,
-        ts: int,
-        stream_name: str,
-        status: str,
-        latency_ms: int | None = None,
-        rows_written: int = 0,
-        error_msg: str | None = None,
-    ) -> None:
-        with write_tx(self.conn):
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO collector_heartbeats
-                    (ts, stream_name, status, latency_ms, rows_written, error_msg)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (ts, stream_name, status, latency_ms, rows_written, error_msg),
-            )
+    def get_last_successful_run_ts(self, stream_name: str) -> int | None:
+        row = self.conn.execute(
+            """
+            SELECT MAX(finished_ts) FROM collector_runs
+            WHERE stream_name = ? AND status IN ('OK', 'SKIPPED_CACHED', 'SKIPPED_NO_NEW_ROWS')
+            """,
+            (stream_name,),
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
 
     def record_run(
         self,

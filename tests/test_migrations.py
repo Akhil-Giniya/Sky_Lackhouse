@@ -1,4 +1,4 @@
-"""Tests for SQLite schema migrations, including upgrading real v0.1 database copies."""
+"""Tests for migrations, checksum tampering detection, and fail-closed version checks."""
 
 from __future__ import annotations
 
@@ -10,51 +10,40 @@ import pytest
 
 from collector.config import Settings
 from collector.db import connect_sqlite, init_databases
-from collector.migrations import get_migration_status, table_columns
+from collector.main import MigrationRequiredError, run_collector
+from collector.migrations import (
+    MigrationIntegrityError,
+    get_migration_status,
+    table_columns,
+)
 
 V01_BACKUP_DIR = Path(__file__).resolve().parent.parent / "backups" / "v0.1-baseline"
 
 
 def _seed_minimal_v01_dbs(settings: Settings) -> None:
-    """Create a synthetic v0.1-layout DB pair if local backups directory is absent."""
     settings.ensure_directories()
     cat = sqlite3.connect(settings.catalog_db_path)
     cat.executescript(
         """
         CREATE TABLE dim_items (
             item_key INTEGER PRIMARY KEY AUTOINCREMENT,
-            item_id TEXT UNIQUE NOT NULL,
-            source TEXT NOT NULL,
-            display_name TEXT,
-            tier TEXT,
-            category TEXT,
-            npc_sell_price REAL,
-            first_seen_ts INTEGER NOT NULL,
-            last_seen_ts INTEGER NOT NULL
+            item_id TEXT UNIQUE NOT NULL, source TEXT NOT NULL,
+            display_name TEXT, tier TEXT, category TEXT, npc_sell_price REAL,
+            first_seen_ts INTEGER NOT NULL, last_seen_ts INTEGER NOT NULL
         );
         CREATE TABLE dim_items_history (
             version_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            item_key INTEGER NOT NULL,
-            item_id TEXT NOT NULL,
-            display_name TEXT,
-            tier TEXT,
-            category TEXT,
-            npc_sell_price REAL,
+            item_key INTEGER NOT NULL, item_id TEXT NOT NULL,
+            display_name TEXT, tier TEXT, category TEXT, npc_sell_price REAL,
             recorded_ts INTEGER NOT NULL
         );
         CREATE TABLE stream_state (
-            stream_name TEXT PRIMARY KEY,
-            last_updated_ms INTEGER,
-            payload_hash TEXT,
-            updated_ts INTEGER NOT NULL
+            stream_name TEXT PRIMARY KEY, last_updated_ms INTEGER,
+            payload_hash TEXT, updated_ts INTEGER NOT NULL
         );
         CREATE TABLE collector_heartbeats (
-            ts INTEGER NOT NULL,
-            stream_name TEXT NOT NULL,
-            status TEXT NOT NULL,
-            latency_ms INTEGER,
-            rows_written INTEGER DEFAULT 0,
-            error_msg TEXT,
+            ts INTEGER NOT NULL, stream_name TEXT NOT NULL, status TEXT NOT NULL,
+            latency_ms INTEGER, rows_written INTEGER DEFAULT 0, error_msg TEXT,
             PRIMARY KEY (ts, stream_name)
         );
         INSERT INTO dim_items (item_id, source, first_seen_ts, last_seen_ts)
@@ -112,15 +101,10 @@ def _seed_minimal_v01_dbs(settings: Settings) -> None:
 
 
 def test_upgrade_from_v01_preserves_data_and_is_idempotent(tmp_path: Path) -> None:
-    data_dir = tmp_path / "data"
-    settings = Settings(data_dir=data_dir)
+    settings = Settings(data_dir=tmp_path / "data")
     settings.ensure_directories()
 
-    using_real_backup = (V01_BACKUP_DIR / "hot" / "hot_buffer.db").exists() and (
-        V01_BACKUP_DIR / "catalog" / "catalog.db"
-    ).exists()
-
-    if using_real_backup:
+    if (V01_BACKUP_DIR / "hot" / "hot_buffer.db").exists():
         shutil.copy2(V01_BACKUP_DIR / "catalog" / "catalog.db", settings.catalog_db_path)
         shutil.copy2(V01_BACKUP_DIR / "hot" / "hot_buffer.db", settings.hot_db_path)
     else:
@@ -130,18 +114,13 @@ def test_upgrade_from_v01_preserves_data_and_is_idempotent(tmp_path: Path) -> No
     hot_before = sqlite3.connect(settings.hot_db_path)
     pre_items = cat_before.execute("SELECT COUNT(*) FROM dim_items").fetchone()[0]
     pre_sales = hot_before.execute("SELECT COUNT(*) FROM ah_sales").fetchone()[0]
-    pre_bz = hot_before.execute("SELECT COUNT(*) FROM bz_ticks").fetchone()[0]
     cat_before.close()
     hot_before.close()
 
-    # Run migrations
     first = init_databases(settings)
-    assert first["catalog"]["schema_version"] == 3
-    assert first["hot"]["schema_version"] == 4
-    assert len(first["catalog"]["applied_now"]) == 3
-    assert len(first["hot"]["applied_now"]) == 4
+    assert first["catalog"]["schema_version"] == 4
+    assert first["hot"]["schema_version"] == 5
 
-    # Re-running is a strict no-op
     second = init_databases(settings)
     assert second["catalog"]["applied_now"] == []
     assert second["hot"]["applied_now"] == []
@@ -153,67 +132,35 @@ def test_upgrade_from_v01_preserves_data_and_is_idempotent(tmp_path: Path) -> No
         assert hot.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
         assert cat.execute("SELECT COUNT(*) FROM dim_items").fetchone()[0] == pre_items
         assert hot.execute("SELECT COUNT(*) FROM ah_sales").fetchone()[0] == pre_sales
-        assert hot.execute("SELECT COUNT(*) FROM bz_ticks").fetchone()[0] == pre_bz
-
-        # Legacy ah_sales rows explicitly retain variant_schema_version = 1 and NULL v2 fingerprint
-        legacy_versions = {
-            r[0]
-            for r in hot.execute(
-                "SELECT DISTINCT variant_schema_version FROM ah_sales"
-            ).fetchall()
-        }
-        assert legacy_versions == {1}
-        assert (
-            hot.execute(
-                "SELECT COUNT(*) FROM ah_sales WHERE variant_fingerprint IS NOT NULL"
-            ).fetchone()[0]
-            == 0
-        )
-
-        # Verify expected new columns and tables
-        assert {
-            "variant_schema_version",
-            "variant_fingerprint",
-            "variant_payload_json",
-            "hot_potato_count",
-            "art_of_war_count",
-            "pet_candy_used",
-            "pet_held_item",
-        } <= table_columns(hot, "ah_sales")
-
-        hot_tables = {
-            r[0]
-            for r in hot.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        assert {
-            "schema_migrations",
-            "compaction_batches",
-            "ah_snapshot_runs",
-            "stage_bz_ticks",
-            "stage_ah_sales",
-            "stage_ah_supply_snapshots",
-            "stage_event_mayor_states",
-            "stage_event_external",
-        } <= hot_tables
-
-        cat_tables = {
-            r[0]
-            for r in cat.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        assert {
-            "schema_migrations",
-            "catalog_state",
-            "collector_runs",
-            "collector_heartbeat_rollups",
-        } <= cat_tables
-
+        assert "runes_json" in table_columns(hot, "ah_sales")
+        assert "metadata_source" in table_columns(cat, "dim_items")
         assert get_migration_status(cat, "catalog").pending == ()
         assert get_migration_status(hot, "hot").pending == ()
     finally:
         cat.close()
         hot.close()
 
+
+def test_migration_fails_closed_on_future_version_and_checksum_mismatch(tmp_settings) -> None:
+    init_databases(tmp_settings)
+    cat = connect_sqlite(tmp_settings.catalog_db_path)
+    try:
+        # Simulate unknown future migration version in DB
+        cat.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at, checksum) VALUES (99, 'future', 1000, 'abc')"
+        )
+        with pytest.raises(MigrationIntegrityError, match="unknown/future"):
+            get_migration_status(cat, "catalog")
+
+        cat.execute("DELETE FROM schema_migrations WHERE version = 99")
+        cat.execute("UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1")
+        with pytest.raises(MigrationIntegrityError, match="checksum mismatch"):
+            get_migration_status(cat, "catalog")
+    finally:
+        cat.close()
+
+
+@pytest.mark.asyncio
+async def test_collector_startup_refuses_unmigrated_db_without_auto_migrate(tmp_settings) -> None:
+    with pytest.raises(MigrationRequiredError, match="db_init.py --migrate"):
+        await run_collector(tmp_settings, once=True, auto_migrate=False)

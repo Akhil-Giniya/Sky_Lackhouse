@@ -6,13 +6,14 @@ Type=oneshot
 User=skyblock
 Group=skyblock
 WorkingDirectory=/opt/skyblock/app
-EnvironmentFile=-/etc/skyblock-lakehouse.env
 Environment=PYTHONUNBUFFERED=1
+Environment=SKYBLOCK_REQUIRE_ENV=1
+EnvironmentFile=/etc/skyblock-lakehouse.env
 ExecStart=/opt/skyblock/app/.venv/bin/python scripts/compact_to_parquet.py
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/mnt/lakehouse
+ReadWritePaths=/mnt/lakehouse /var/cache/skyblock-duckdb
 StandardOutput=journal
 StandardError=journal

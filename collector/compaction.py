@@ -1,4 +1,4 @@
-"""Crash-safe staged Parquet compaction with durable manifest and compare-and-delete."""
+"""Crash-safe staged Parquet compaction with exact bounds, fsync durability, and compare-delete."""
 
 from __future__ import annotations
 
@@ -21,13 +21,17 @@ import orjson
 from .catalog import CatalogManager
 from .config import Settings
 from .db import connect_sqlite, write_tx
-from .migrations import apply_migrations
+from .migrations import get_migration_status
 
 logger = logging.getLogger(__name__)
 
+VALID_BATCH_STATUSES: frozenset[str] = frozenset(
+    {"PREPARING", "STAGED", "EXPORTED", "VERIFIED", "COMMITTED", "CLEANED"}
+)
+
 
 class CompactionLockError(RuntimeError):
-    """Raised when another compaction worker already holds the process lock."""
+    """Raised when another compaction/backup worker already holds the process lock."""
 
 
 @dataclass(frozen=True)
@@ -80,7 +84,7 @@ COMPACTION_SPECS: dict[str, TableCompactionSpec] = {
             "is_bin", "price", "item_count", "recomb", "stars",
             "hot_potato_count", "art_of_war_count",
             "pet_level", "pet_candy_used", "pet_held_item",
-            "reforge", "skin", "enchants_json", "attributes_json", "gems_json",
+            "reforge", "skin", "enchants_json", "attributes_json", "gems_json", "runes_json",
         ),
         select_sql="""
             auction_id,
@@ -104,7 +108,8 @@ COMPACTION_SPECS: dict[str, TableCompactionSpec] = {
             skin,
             enchants_json,
             attributes_json,
-            gems_json
+            gems_json,
+            runes_json
         """,
     ),
     "ah_supply_snapshots": TableCompactionSpec(
@@ -176,7 +181,7 @@ def _row_fingerprint_udf(*values: Any) -> str:
     return hashlib.sha256(orjson.dumps(values)).hexdigest()
 
 
-def _file_sha256(path: Path) -> str:
+def file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         while True:
@@ -185,6 +190,20 @@ def _file_sha256(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _fsync_file_and_dir(path: Path) -> None:
+    """Flush file bytes and directory entry to stable storage."""
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    dir_fd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _utc_day_bounds(dt_str: str) -> tuple[int, int]:
@@ -203,7 +222,7 @@ def _connect_duck(settings: Settings) -> duckdb.DuckDBPyConnection:
     return duck
 
 
-def _validate_parquet_file(
+def validate_parquet_file(
     duck: duckdb.DuckDBPyConnection,
     parquet_path: Path,
     spec: TableCompactionSpec,
@@ -246,7 +265,7 @@ def _validate_parquet_file(
             f"Parquet {parquet_path} missing expected columns: {sorted(missing_cols)}"
         )
 
-    return _file_sha256(parquet_path)
+    return file_sha256(parquet_path)
 
 
 def _stage_batch_chunks(
@@ -254,7 +273,7 @@ def _stage_batch_chunks(
     spec: TableCompactionSpec,
     *,
     batch_id: str,
-    day_start: int,
+    lower_bound: int,
     upper_bound: int,
     chunk_size: int,
 ) -> int:
@@ -284,7 +303,7 @@ def _stage_batch_chunks(
                   )
                 LIMIT ?
                 """,
-                (batch_id, day_start, upper_bound, batch_id, chunk_size),
+                (batch_id, lower_bound, upper_bound, batch_id, chunk_size),
             )
             inserted = hot_conn.total_changes - before
             total_staged += inserted
@@ -310,24 +329,28 @@ def _process_batch(
     table_name = str(batch_row["table_name"])
     dt_str = str(batch_row["partition_date"])
     status = str(batch_row["status"])
+    if status not in VALID_BATCH_STATUSES:
+        raise RuntimeError(f"Unsupported compaction batch status {status!r} for {batch_id}")
+
     spec = COMPACTION_SPECS[table_name]
     rel_path = str(batch_row["output_relative_path"])
     final_path = settings.lake_dir / rel_path
     tmp_path = final_path.with_name(f".{final_path.name}.tmp")
     day_start, day_end = _utc_day_bounds(dt_str)
+    lower_bound = int(batch_row["source_min_ts"]) if batch_row["source_min_ts"] is not None else day_start
+    upper_bound = int(batch_row["source_max_ts"]) if batch_row["source_max_ts"] is not None else day_end
 
     def _maybe_fault(stage: str) -> None:
         if fault_hook is not None:
             fault_hook(stage)
 
-    # 1. PREPARING -> STAGED
     if status == "PREPARING":
         staged_count = _stage_batch_chunks(
             hot_conn,
             spec,
             batch_id=batch_id,
-            day_start=day_start,
-            upper_bound=day_end,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
             chunk_size=settings.compaction_chunk_size,
         )
         if staged_count == 0:
@@ -352,7 +375,6 @@ def _process_batch(
         ).fetchone()[0]
     )
 
-    # 2. STAGED -> EXPORTED
     if status == "STAGED":
         final_path.parent.mkdir(parents=True, exist_ok=True)
         if tmp_path.exists():
@@ -376,8 +398,10 @@ def _process_batch(
                     """
                 )
                 _maybe_fault("DURING_TEMP_WRITE")
-                _validate_parquet_file(duck, tmp_path, spec, staged_count)
+                validate_parquet_file(duck, tmp_path, spec, staged_count)
+                _fsync_file_and_dir(tmp_path)
                 os.replace(tmp_path, final_path)
+                _fsync_file_and_dir(final_path)
             except Exception as exc:
                 if tmp_path.exists():
                     tmp_path.unlink()
@@ -400,18 +424,18 @@ def _process_batch(
             )
         status = "EXPORTED"
 
-    # 3. EXPORTED -> VERIFIED
     if status == "EXPORTED":
         if not final_path.exists():
-            # Recover by rolling back state to STAGED if file vanished externally
             with write_tx(hot_conn):
                 hot_conn.execute(
                     "UPDATE compaction_batches SET status = 'STAGED' WHERE batch_id = ?",
                     (batch_id,),
                 )
-            raise RuntimeError(f"Expected Parquet file missing for EXPORTED batch {batch_id}: {final_path}")
+            raise RuntimeError(
+                f"Expected Parquet file missing for EXPORTED batch {batch_id}: {final_path}"
+            )
 
-        sha256 = _validate_parquet_file(duck, final_path, spec, staged_count)
+        sha256 = validate_parquet_file(duck, final_path, spec, staged_count)
         with write_tx(hot_conn):
             hot_conn.execute(
                 """
@@ -424,7 +448,6 @@ def _process_batch(
         status = "VERIFIED"
         _maybe_fault("AFTER_VERIFY")
 
-    # 4. VERIFIED -> COMMITTED (atomic compare-and-delete + manifest update)
     deleted_count = 0
     if status == "VERIFIED":
         row = hot_conn.execute(
@@ -432,7 +455,7 @@ def _process_batch(
             (batch_id,),
         ).fetchone()
         recorded_sha = row["output_sha256"] if row else None
-        actual_sha = _validate_parquet_file(duck, final_path, spec, staged_count)
+        actual_sha = validate_parquet_file(duck, final_path, spec, staged_count)
         if recorded_sha and actual_sha != recorded_sha:
             raise RuntimeError(
                 f"Checksum mismatch for {final_path}: expected={recorded_sha}, got={actual_sha}"
@@ -441,9 +464,7 @@ def _process_batch(
         _maybe_fault("DURING_DELETE")
 
         src_cols_csv = ", ".join(f"{spec.name}.{c}" for c in spec.data_cols)
-        pk_match = " AND ".join(
-            f"stg.{pk} = {spec.name}.{pk}" for pk in spec.pk_cols
-        )
+        pk_match = " AND ".join(f"stg.{pk} = {spec.name}.{pk}" for pk in spec.pk_cols)
         with write_tx(hot_conn):
             before = hot_conn.total_changes
             hot_conn.execute(
@@ -470,7 +491,6 @@ def _process_batch(
         status = "COMMITTED"
         _maybe_fault("AFTER_DELETE")
 
-    # 5. COMMITTED -> CLEANED
     if status == "COMMITTED":
         with write_tx(hot_conn):
             hot_conn.execute(
@@ -564,7 +584,9 @@ def compact_completed_days(
             ) from exc
 
         hot_conn = connect_sqlite(settings.hot_db_path)
-        apply_migrations(hot_conn, "hot")
+        if get_migration_status(hot_conn, "hot").pending:
+            hot_conn.close()
+            raise RuntimeError("hot_buffer.db has pending migrations; run db_init.py --migrate")
         hot_conn.create_function("row_fp", -1, _row_fingerprint_udf)
 
         duck = _connect_duck(settings)
@@ -572,7 +594,7 @@ def compact_completed_days(
         total_compacted = 0
 
         try:
-            # 1. Resume any non-terminal batches first
+            # 1. Resume any non-terminal batches using their persisted immutable bounds
             pending_rows = hot_conn.execute(
                 """
                 SELECT * FROM compaction_batches
@@ -622,18 +644,18 @@ def compact_completed_days(
                             """
                             INSERT INTO compaction_batches (
                                 batch_id, table_name, partition_date, status,
-                                source_row_count, output_relative_path, created_ts
-                            ) VALUES (?, ?, ?, 'PREPARING', 0, ?, ?)
+                                source_row_count, output_relative_path, created_ts,
+                                source_min_ts, source_max_ts
+                            ) VALUES (?, ?, ?, 'PREPARING', 0, ?, ?, ?, ?)
                             """,
-                            (batch_id, spec.name, dt_str, rel_path, now_ts),
+                            (batch_id, spec.name, dt_str, rel_path, now_ts, day_start, upper_bound),
                         )
 
-                    # Stage exact chunked rows up to upper_bound, then transition to STAGED
                     staged_count = _stage_batch_chunks(
                         hot_conn,
                         spec,
                         batch_id=batch_id,
-                        day_start=day_start,
+                        lower_bound=day_start,
                         upper_bound=upper_bound,
                         chunk_size=settings.compaction_chunk_size,
                     )
@@ -669,21 +691,13 @@ def compact_completed_days(
                 wal_row = hot_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
                 wal_result = tuple(wal_row) if wal_row else None
 
-            # Prune old CLEANED manifest records past retention
-            retention_cutoff = int(time.time()) - settings.compaction_batch_retention_days * 86400
-            with write_tx(hot_conn):
-                hot_conn.execute(
-                    "DELETE FROM compaction_batches WHERE status = 'CLEANED' AND cleaned_ts < ?",
-                    (retention_cutoff,),
-                )
-
             dim_path: Path | None = None
             if settings.catalog_db_path.exists():
                 cat_conn = connect_sqlite(settings.catalog_db_path)
                 try:
-                    apply_migrations(cat_conn, "catalog")
-                    catalog = CatalogManager(cat_conn, settings)
-                    dim_path = catalog.sync_parquet_mirror_if_dirty()
+                    if not get_migration_status(cat_conn, "catalog").pending:
+                        catalog = CatalogManager(cat_conn, settings)
+                        dim_path = catalog.sync_parquet_mirror_if_dirty()
                 finally:
                     cat_conn.close()
 

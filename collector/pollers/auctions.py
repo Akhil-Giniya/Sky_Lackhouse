@@ -1,4 +1,4 @@
-"""Hardened Auction House pollers: durable ended-AH dedupe and all-or-nothing active sweeps."""
+"""Hardened Auction House pollers: streaming page-by-page active sweeps & durable ended AH."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from ..catalog import CatalogManager
@@ -24,12 +23,13 @@ from ..nbt_normalizer import (
     parse_item_bytes,
     quarantine_nbt_error,
 )
+from .base import PollResult
 
 logger = logging.getLogger(__name__)
 
 
 class SnapshotValidationError(Exception):
-    """Raised when an active-auction page fails contract or metadata consistency checks."""
+    """Raised when an active-auction page or snapshot fails contract/resource checks."""
 
     def __init__(self, category: str, message: str) -> None:
         super().__init__(message)
@@ -43,6 +43,7 @@ class DecodeBatchStats:
     decoded_count: int
     rejected_count: int
     missing_bytes_count: int
+    uncompressed_bytes_total: int
     error_categories: dict[str, int]
 
 
@@ -50,10 +51,11 @@ def _decode_auction_batch(
     auctions: list[dict[str, Any]],
     settings: Settings,
 ) -> DecodeBatchStats:
-    """Decode item_bytes for a batch of auctions with explicit parse accounting."""
+    """Decode item_bytes for a batch of auctions with explicit parse & memory accounting."""
     decoded: list[tuple[dict[str, Any], NormalizedItem]] = []
     rejected = 0
     missing_bytes = 0
+    uncompressed_total = 0
     categories: Counter[str] = Counter()
 
     for auc in auctions:
@@ -97,6 +99,7 @@ def _decode_auction_batch(
             )
             continue
 
+        uncompressed_total += norm.uncompressed_bytes
         decoded.append((auc, norm))
 
     return DecodeBatchStats(
@@ -105,6 +108,7 @@ def _decode_auction_batch(
         decoded_count=len(decoded),
         rejected_count=rejected,
         missing_bytes_count=missing_bytes,
+        uncompressed_bytes_total=uncompressed_total,
         error_categories=dict(categories),
     )
 
@@ -120,15 +124,26 @@ def validate_page_response(
     """Validate Hypixel /auctions page schema and cross-page snapshot consistency."""
     if not isinstance(payload, dict) or not payload.get("success", False):
         cause = payload.get("cause", "unknown") if isinstance(payload, dict) else "non-dict"
-        raise SnapshotValidationError("API_SUCCESS_FALSE", f"Page {requested_page} success=false: {cause}")
+        raise SnapshotValidationError(
+            "API_SUCCESS_FALSE", f"Page {requested_page} success=false: {cause}"
+        )
 
     raw_lu = payload.get("lastUpdated")
-    if not isinstance(raw_lu, int) or raw_lu <= 0:
-        raise SnapshotValidationError("INVALID_LAST_UPDATED", f"Page {requested_page} invalid lastUpdated: {raw_lu!r}")
+    if not isinstance(raw_lu, int) or isinstance(raw_lu, bool) or raw_lu <= 0:
+        raise SnapshotValidationError(
+            "INVALID_LAST_UPDATED", f"Page {requested_page} invalid lastUpdated: {raw_lu!r}"
+        )
 
     raw_tp = payload.get("totalPages")
-    if not isinstance(raw_tp, int) or raw_tp <= 0 or raw_tp > max_pages:
-        raise SnapshotValidationError("INVALID_TOTAL_PAGES", f"Page {requested_page} invalid totalPages: {raw_tp!r}")
+    if (
+        not isinstance(raw_tp, int)
+        or isinstance(raw_tp, bool)
+        or raw_tp <= 0
+        or raw_tp > max_pages
+    ):
+        raise SnapshotValidationError(
+            "INVALID_TOTAL_PAGES", f"Page {requested_page} invalid totalPages: {raw_tp!r}"
+        )
 
     if expected_last_updated is not None and raw_lu != expected_last_updated:
         raise SnapshotValidationError(
@@ -158,7 +173,7 @@ def validate_page_response(
 
 
 class EndedAuctionsPoller:
-    """Polls /v2/skyblock/auctions_ended with SQLite-authoritative deduplication and loss accounting."""
+    """Polls /v2/skyblock/auctions_ended with SQLite-authoritative deduplication & gap logging."""
 
     stream_name = "ah_ended"
 
@@ -193,8 +208,18 @@ class EndedAuctionsPoller:
             existing.update(str(r[0]) for r in rows)
         return existing
 
-    async def poll_once(self) -> int:
+    async def poll_once(self) -> PollResult:
         started_ts = int(time.time())
+        prev_ok_ts = self.catalog.get_last_successful_run_ts(self.stream_name)
+        gap_note: str | None = None
+        if prev_ok_ts is not None:
+            gap = started_ts - prev_ok_ts
+            if gap > self.settings.ah_ended_retention_window_sec:
+                gap_note = (
+                    f"exposure_gap_sec={gap} > retention_window={self.settings.ah_ended_retention_window_sec}"
+                )
+                logger.warning("ah_ended poll gap exceeds upstream window: %s", gap_note)
+
         try:
             payload, latency_ms = await self.http.fetch_json(
                 self.endpoint_url,
@@ -202,45 +227,54 @@ class EndedAuctionsPoller:
                 retry_budget_sec=self.settings.ah_ended_retry_budget_sec,
             )
         except HttpFetchError as exc:
-            finished_ts = int(time.time())
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
-                finished_ts=finished_ts,
+                finished_ts=int(time.time()),
                 status=exc.status,
                 http_status=exc.http_status,
                 latency_ms=exc.latency_ms,
                 error_category=exc.error_category,
                 error_message=exc.message,
             )
-            return 0
+            return PollResult(
+                status=exc.status,
+                rows_written=0,
+                error_category=exc.error_category,
+                retry_after_sec=exc.retry_after_sec,
+            )
 
         if not payload.get("success", False) or not isinstance(payload.get("auctions"), list):
-            finished_ts = int(time.time())
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
-                finished_ts=finished_ts,
+                finished_ts=int(time.time()),
                 status="ERROR",
                 http_status=200,
                 latency_ms=latency_ms,
                 error_category="INVALID_SCHEMA",
                 error_message=f"Invalid auctions_ended response: {payload.get('cause', 'bad schema')}",
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category="INVALID_SCHEMA")
 
         raw_auctions: list[dict[str, Any]] = payload["auctions"]
         records_received = len(raw_auctions)
-        missing_id_count = 0
+        invalid_count = 0
         deduped_in_payload: dict[str, dict[str, Any]] = {}
 
         for auc in raw_auctions:
             if not isinstance(auc, dict):
-                missing_id_count += 1
+                invalid_count += 1
                 continue
             aid = str(auc.get("auction_id") or "").strip()
-            if not aid:
-                missing_id_count += 1
+            price = auc.get("price")
+            if (
+                not aid
+                or not isinstance(price, int)
+                or isinstance(price, bool)
+                or price < 0
+            ):
+                invalid_count += 1
                 continue
             deduped_in_payload.setdefault(aid, auc)
 
@@ -248,21 +282,21 @@ class EndedAuctionsPoller:
         candidates = [
             auc for aid, auc in deduped_in_payload.items() if aid not in existing_ids
         ]
-        pre_existing_dups = records_received - missing_id_count - len(candidates)
+        pre_existing_dups = records_received - invalid_count - len(candidates)
 
-        if not candidates and missing_id_count == 0:
-            finished_ts = int(time.time())
+        if not candidates and invalid_count == 0:
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
-                finished_ts=finished_ts,
+                finished_ts=int(time.time()),
                 status="SKIPPED_NO_NEW_ROWS",
                 http_status=200,
                 latency_ms=latency_ms,
                 records_received=records_received,
                 rows_ignored_duplicate=pre_existing_dups,
+                error_message=gap_note,
             )
-            return 0
+            return PollResult(status="SKIPPED_NO_NEW_ROWS", rows_written=0)
 
         loop = asyncio.get_running_loop()
         stats = await loop.run_in_executor(
@@ -281,7 +315,7 @@ class EndedAuctionsPoller:
             rows: list[tuple[Any, ...]] = []
             for auc, norm in stats.decoded:
                 ended_ms = int(auc.get("timestamp") or 0)
-                ended_ts = ended_ms // 1000 if ended_ms else started_ts
+                ended_ts = ended_ms // 1000 if ended_ms > 0 else started_ts
                 rows.append(
                     (
                         str(auc["auction_id"]).strip(),
@@ -292,7 +326,7 @@ class EndedAuctionsPoller:
                         norm.variant_fingerprint,
                         norm.variant_payload_json,
                         1 if auc.get("bin") else 0,
-                        int(auc.get("price") or 0),
+                        int(auc["price"]),
                         norm.item_count,
                         norm.recomb,
                         norm.stars,
@@ -306,6 +340,7 @@ class EndedAuctionsPoller:
                         norm.enchants_json,
                         norm.attributes_json,
                         norm.gems_json,
+                        norm.runes_json,
                     )
                 )
 
@@ -320,8 +355,8 @@ class EndedAuctionsPoller:
                             is_bin, price, item_count, recomb, stars,
                             hot_potato_count, art_of_war_count,
                             pet_level, pet_candy_used, pet_held_item,
-                            reforge, skin, enchants_json, attributes_json, gems_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            reforge, skin, enchants_json, attributes_json, gems_json, runes_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(auction_id) DO NOTHING
                         """,
                         rows,
@@ -329,24 +364,23 @@ class EndedAuctionsPoller:
                     rows_inserted = self.hot_conn.total_changes - before_changes
                     insert_dups = len(rows) - rows_inserted
             except sqlite3.Error as exc:
-                finished_ts = int(time.time())
                 self.catalog.record_run(
                     stream_name=self.stream_name,
                     started_ts=started_ts,
-                    finished_ts=finished_ts,
+                    finished_ts=int(time.time()),
                     status="ERROR",
                     http_status=200,
                     latency_ms=latency_ms,
                     records_received=records_received,
                     records_decoded=stats.decoded_count,
-                    records_rejected=stats.rejected_count + missing_id_count,
+                    records_rejected=stats.rejected_count + invalid_count,
                     rows_ignored_duplicate=pre_existing_dups,
                     error_category="SQLITE_WRITE_ERROR",
                     error_message=f"{type(exc).__name__}: {exc}",
                 )
                 raise
 
-        total_rejected = stats.rejected_count + missing_id_count
+        total_rejected = stats.rejected_count + invalid_count
         total_dups = pre_existing_dups + insert_dups
         if total_rejected > 0:
             status = "DEGRADED"
@@ -355,17 +389,16 @@ class EndedAuctionsPoller:
         elif rows_inserted == 0:
             status = "SKIPPED_NO_NEW_ROWS"
             err_cat = None
-            err_msg = None
+            err_msg = gap_note
         else:
             status = "OK"
             err_cat = None
-            err_msg = None
+            err_msg = gap_note
 
-        finished_ts = int(time.time())
         self.catalog.record_run(
             stream_name=self.stream_name,
             started_ts=started_ts,
-            finished_ts=finished_ts,
+            finished_ts=int(time.time()),
             status=status,
             http_status=200,
             latency_ms=latency_ms,
@@ -377,37 +410,11 @@ class EndedAuctionsPoller:
             error_category=err_cat,
             error_message=err_msg,
         )
-        return rows_inserted
-
-
-def _aggregate_active_pages(
-    pages: list[list[dict[str, Any]]],
-    settings: Settings,
-) -> tuple[dict[str, dict[str, Any]], DecodeBatchStats]:
-    """Decode and aggregate all active AH pages, returning snapshots + exact parse stats."""
-    all_auctions: list[dict[str, Any]] = []
-    for p in pages:
-        all_auctions.extend(p)
-
-    stats = _decode_auction_batch(all_auctions, settings)
-    grouped: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"bin_prices": [], "clean_bin_prices": [], "bid_count": 0}
-    )
-    for auc, norm in stats.decoded:
-        bucket = grouped[norm.item_id]
-        if auc.get("bin"):
-            price = int(auc.get("starting_bid") or 0)
-            bucket["bin_prices"].append(price)
-            if norm.is_clean_variant:
-                bucket["clean_bin_prices"].append(price)
-        else:
-            bucket["bid_count"] += 1
-
-    return dict(grouped), stats
+        return PollResult(status=status, rows_written=rows_inserted, error_category=err_cat)
 
 
 class ActiveAuctionsPoller:
-    """All-or-nothing /v2/skyblock/auctions?page=N poller with snapshot-run manifests."""
+    """Streaming, memory-bounded, all-or-nothing /v2/skyblock/auctions?page=N poller."""
 
     stream_name = "ah_active"
 
@@ -442,6 +449,9 @@ class ActiveAuctionsPoller:
         auctions_rejected: int,
         auctions_missing_bytes: int,
         items_aggregated: int,
+        bytes_received: int,
+        auctions_invalid: int,
+        auctions_duplicate_id: int,
         status: str,
         error_message: str | None,
     ) -> None:
@@ -452,8 +462,9 @@ class ActiveAuctionsPoller:
                     run_id, last_updated_ms, started_ts, completed_ts,
                     total_pages, fetched_pages, auctions_received,
                     auctions_decoded, auctions_rejected, auctions_missing_bytes,
-                    items_aggregated, status, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    items_aggregated, bytes_received, auctions_invalid,
+                    auctions_duplicate_id, status, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -467,29 +478,34 @@ class ActiveAuctionsPoller:
                     auctions_rejected,
                     auctions_missing_bytes,
                     items_aggregated,
+                    bytes_received,
+                    auctions_invalid,
+                    auctions_duplicate_id,
                     status,
                     error_message,
                 ),
             )
 
-    async def poll_once(self) -> int:
+    async def poll_once(self) -> PollResult:
         if self._sweep_lock.locked():
             logger.warning("Skipping ah_active poll: prior sweep still in progress")
-            return 0
+            return PollResult(status="SKIPPED_CACHED", rows_written=0)
 
         async with self._sweep_lock:
             return await self._poll_once_locked()
 
-    async def _poll_once_locked(self) -> int:
+    async def _poll_once_locked(self) -> PollResult:
         started_ts = int(time.time())
         start_mono = time.monotonic()
+        deadline_mono = start_mono + self.settings.ah_active_sweep_deadline_sec
         run_id = uuid.uuid4().hex
 
         try:
-            page0_payload, _ = await self.http.fetch_json(
+            page0_payload, _, p0_bytes = await self.http.fetch_json_with_meta(
                 self.endpoint_url,
                 params={"page": 0},
                 stream_name=f"{self.stream_name}:p0",
+                retry_budget_sec=min(self.settings.ah_active_sweep_deadline_sec, 30.0),
             )
             last_updated_ms, total_pages, page0_auctions = validate_page_response(
                 page0_payload,
@@ -499,216 +515,285 @@ class ActiveAuctionsPoller:
         except HttpFetchError as exc:
             finished_ts = int(time.time())
             self._record_snapshot_run(
-                run_id=run_id,
-                last_updated_ms=0,
-                started_ts=started_ts,
-                completed_ts=finished_ts,
-                total_pages=0,
-                fetched_pages=0,
-                auctions_received=0,
-                auctions_decoded=0,
-                auctions_rejected=0,
-                auctions_missing_bytes=0,
-                items_aggregated=0,
-                status="FAILED",
-                error_message=exc.message,
+                run_id=run_id, last_updated_ms=0, started_ts=started_ts, completed_ts=finished_ts,
+                total_pages=0, fetched_pages=0, auctions_received=0, auctions_decoded=0,
+                auctions_rejected=0, auctions_missing_bytes=0, items_aggregated=0,
+                bytes_received=0, auctions_invalid=0, auctions_duplicate_id=0,
+                status="FAILED", error_message=exc.message,
             )
             self.catalog.record_run(
-                stream_name=self.stream_name,
-                started_ts=started_ts,
-                finished_ts=finished_ts,
-                status=exc.status,
-                http_status=exc.http_status,
-                latency_ms=exc.latency_ms,
-                error_category=exc.error_category,
-                error_message=exc.message,
-                run_id=run_id,
+                stream_name=self.stream_name, started_ts=started_ts, finished_ts=finished_ts,
+                status=exc.status, http_status=exc.http_status, latency_ms=exc.latency_ms,
+                error_category=exc.error_category, error_message=exc.message, run_id=run_id,
             )
-            return 0
+            return PollResult(
+                status=exc.status,
+                rows_written=0,
+                error_category=exc.error_category,
+                retry_after_sec=exc.retry_after_sec,
+            )
         except SnapshotValidationError as exc:
             finished_ts = int(time.time())
             latency_ms = int((time.monotonic() - start_mono) * 1000)
             self._record_snapshot_run(
-                run_id=run_id,
-                last_updated_ms=0,
-                started_ts=started_ts,
-                completed_ts=finished_ts,
-                total_pages=0,
-                fetched_pages=0,
-                auctions_received=0,
-                auctions_decoded=0,
-                auctions_rejected=0,
-                auctions_missing_bytes=0,
-                items_aggregated=0,
-                status="FAILED",
-                error_message=str(exc),
+                run_id=run_id, last_updated_ms=0, started_ts=started_ts, completed_ts=finished_ts,
+                total_pages=0, fetched_pages=0, auctions_received=0, auctions_decoded=0,
+                auctions_rejected=0, auctions_missing_bytes=0, items_aggregated=0,
+                bytes_received=0, auctions_invalid=0, auctions_duplicate_id=0,
+                status="FAILED", error_message=str(exc),
             )
             self.catalog.record_run(
-                stream_name=self.stream_name,
-                started_ts=started_ts,
-                finished_ts=finished_ts,
-                status="ERROR",
-                http_status=200,
-                latency_ms=latency_ms,
-                error_category=exc.category,
-                error_message=str(exc),
-                run_id=run_id,
+                stream_name=self.stream_name, started_ts=started_ts, finished_ts=finished_ts,
+                status="ERROR", http_status=200, latency_ms=latency_ms,
+                error_category=exc.category, error_message=str(exc), run_id=run_id,
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category=exc.category)
 
         prev_ms, _ = self.catalog.get_stream_state(self.stream_name)
         if prev_ms == last_updated_ms:
             finished_ts = int(time.time())
             latency_ms = int((time.monotonic() - start_mono) * 1000)
             self.catalog.record_run(
-                stream_name=self.stream_name,
-                started_ts=started_ts,
-                finished_ts=finished_ts,
-                status="SKIPPED_CACHED",
-                http_status=200,
-                latency_ms=latency_ms,
-                pages_expected=total_pages,
-                pages_received=1,
-                run_id=run_id,
+                stream_name=self.stream_name, started_ts=started_ts, finished_ts=finished_ts,
+                status="SKIPPED_CACHED", http_status=200, latency_ms=latency_ms,
+                pages_expected=total_pages, pages_received=1, run_id=run_id,
             )
-            return 0
+            return PollResult(status="SKIPPED_CACHED", rows_written=0)
 
-        pages_auctions: dict[int, list[dict[str, Any]]] = {0: page0_auctions}
-        page_errors: list[str] = []
-
-        if total_pages > 1:
-            sem = asyncio.Semaphore(self.settings.ah_active_max_concurrency)
-            deadline_mono = start_mono + self.settings.ah_active_sweep_deadline_sec
-
-            async def fetch_one_page(page_idx: int) -> tuple[int, list[dict[str, Any]] | None, str | None]:
-                async with sem:
-                    attempts = max(1, self.settings.ah_active_page_retries + 1)
-                    last_err = "unknown"
-                    for attempt in range(attempts):
-                        rem = deadline_mono - time.monotonic()
-                        if rem <= 0:
-                            return page_idx, None, f"Page {page_idx} sweep deadline exceeded"
-                        try:
-                            p_data, _ = await self.http.fetch_json(
-                                self.endpoint_url,
-                                params={"page": page_idx},
-                                stream_name=f"{self.stream_name}:p{page_idx}",
-                                retry_budget_sec=min(rem, 15.0),
-                                max_retries=1,
-                            )
-                            _, _, p_auctions = validate_page_response(
-                                p_data,
-                                requested_page=page_idx,
-                                expected_last_updated=last_updated_ms,
-                                expected_total_pages=total_pages,
-                                max_pages=self.settings.ah_active_max_pages,
-                            )
-                            return page_idx, p_auctions, None
-                        except (HttpFetchError, SnapshotValidationError) as exc:
-                            last_err = f"{type(exc).__name__}: {exc}"
-                            if isinstance(exc, SnapshotValidationError) and exc.category in (
-                                "LAST_UPDATED_MISMATCH",
-                                "TOTAL_PAGES_MISMATCH",
-                                "PAGE_INDEX_MISMATCH",
-                            ):
-                                break
-                            if attempt < attempts - 1:
-                                await asyncio.sleep(min(1.0 * (attempt + 1), max(0.0, deadline_mono - time.monotonic())))
-                    return page_idx, None, last_err
-
-            results = await asyncio.gather(*(fetch_one_page(i) for i in range(1, total_pages)))
-            for idx, p_auctions, err in results:
-                if p_auctions is not None:
-                    pages_auctions[idx] = p_auctions
-                else:
-                    page_errors.append(f"page={idx}: {err}")
-
-        fetched_pages = len(pages_auctions)
-        if fetched_pages != total_pages:
-            finished_ts = int(time.time())
-            latency_ms = int((time.monotonic() - start_mono) * 1000)
-            msg = (
-                f"Incomplete active AH sweep ({fetched_pages}/{total_pages} pages): "
-                + "; ".join(page_errors[:5])
-            )
-            self._record_snapshot_run(
-                run_id=run_id,
-                last_updated_ms=last_updated_ms,
-                started_ts=started_ts,
-                completed_ts=finished_ts,
-                total_pages=total_pages,
-                fetched_pages=fetched_pages,
-                auctions_received=sum(len(v) for v in pages_auctions.values()),
-                auctions_decoded=0,
-                auctions_rejected=0,
-                auctions_missing_bytes=0,
-                items_aggregated=0,
-                status="FAILED",
-                error_message=msg,
-            )
-            self.catalog.record_run(
-                stream_name=self.stream_name,
-                started_ts=started_ts,
-                finished_ts=finished_ts,
-                status="ERROR",
-                http_status=200,
-                latency_ms=latency_ms,
-                pages_expected=total_pages,
-                pages_received=fetched_pages,
-                error_category="INCOMPLETE_SWEEP",
-                error_message=msg,
-                run_id=run_id,
-            )
-            return 0
-
-        ordered_pages = [pages_auctions[i] for i in range(total_pages)]
-        loop = asyncio.get_running_loop()
-        grouped, stats = await loop.run_in_executor(
-            self.executor,
-            _aggregate_active_pages,
-            ordered_pages,
-            self.settings,
+        # Streaming aggregate state — raw page JSON is discarded after each page decodes
+        grouped: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {"bin_prices": [], "clean_bin_prices": [], "bid_count": 0}
         )
+        seen_ids: set[str] = set()
+        state = {
+            "fetched_pages": 0,
+            "bytes_received": 0,
+            "auctions_received": 0,
+            "auctions_decoded": 0,
+            "auctions_rejected": 0,
+            "auctions_missing_bytes": 0,
+            "auctions_invalid": 0,
+            "auctions_duplicate_id": 0,
+            "decoded_bytes": 0,
+        }
+        agg_lock = asyncio.Lock()
+        abort_errors: list[str] = []
+        loop = asyncio.get_running_loop()
 
-        if self.settings.ah_active_strict_nbt and stats.rejected_count > 0:
+        async def _consume_page(auctions: list[dict[str, Any]], raw_bytes: int) -> None:
+            # Validate auction invariants + duplicate IDs before NBT decoding
+            valid_for_decode: list[dict[str, Any]] = []
+            page_invalid = 0
+            page_dup = 0
+
+            async with agg_lock:
+                state["fetched_pages"] += 1
+                state["bytes_received"] += raw_bytes
+                state["auctions_received"] += len(auctions)
+                if state["bytes_received"] > self.settings.ah_active_max_total_bytes:
+                    raise SnapshotValidationError(
+                        "SNAPSHOT_BYTES_EXCEEDED",
+                        f"Total bytes {state['bytes_received']} > {self.settings.ah_active_max_total_bytes}",
+                    )
+                if state["auctions_received"] > self.settings.ah_active_max_auctions:
+                    raise SnapshotValidationError(
+                        "SNAPSHOT_AUCTIONS_EXCEEDED",
+                        f"Total auctions {state['auctions_received']} > {self.settings.ah_active_max_auctions}",
+                    )
+
+                for auc in auctions:
+                    aid = str(auc.get("uuid") or auc.get("auction_id") or "").strip()
+                    is_bin = auc.get("bin")
+                    starting_bid = auc.get("starting_bid")
+                    if (
+                        not aid
+                        or not isinstance(is_bin, bool)
+                        or not isinstance(starting_bid, int)
+                        or isinstance(starting_bid, bool)
+                        or (is_bin and starting_bid <= 0)
+                        or (not is_bin and starting_bid < 0)
+                    ):
+                        page_invalid += 1
+                        continue
+                    if aid in seen_ids:
+                        page_dup += 1
+                        continue
+                    seen_ids.add(aid)
+                    valid_for_decode.append(auc)
+
+                state["auctions_invalid"] += page_invalid
+                state["auctions_duplicate_id"] += page_dup
+
+            if valid_for_decode:
+                stats = await loop.run_in_executor(
+                    self.executor, _decode_auction_batch, valid_for_decode, self.settings
+                )
+                async with agg_lock:
+                    state["auctions_decoded"] += stats.decoded_count
+                    state["auctions_rejected"] += stats.rejected_count
+                    state["auctions_missing_bytes"] += stats.missing_bytes_count
+                    state["decoded_bytes"] += stats.uncompressed_bytes_total
+                    if state["decoded_bytes"] > self.settings.ah_active_max_decoded_bytes:
+                        raise SnapshotValidationError(
+                            "SNAPSHOT_DECODED_BYTES_EXCEEDED",
+                            f"Decoded NBT bytes {state['decoded_bytes']} > {self.settings.ah_active_max_decoded_bytes}",
+                        )
+                    for auc, norm in stats.decoded:
+                        bucket = grouped[norm.item_id]
+                        if auc["bin"]:
+                            price = int(auc["starting_bid"])
+                            bucket["bin_prices"].append(price)
+                            if norm.is_clean_variant:
+                                bucket["clean_bin_prices"].append(price)
+                        else:
+                            bucket["bid_count"] += 1
+
+        try:
+            async with asyncio.timeout(max(1.0, deadline_mono - time.monotonic())):
+                await _consume_page(page0_auctions, p0_bytes)
+                page0_auctions.clear()
+
+                if total_pages > 1:
+                    sem = asyncio.Semaphore(self.settings.ah_active_max_concurrency)
+
+                    async def fetch_and_consume(page_idx: int) -> None:
+                        async with sem:
+                            attempts = max(1, self.settings.ah_active_page_retries + 1)
+                            last_err = "unknown"
+                            for attempt in range(attempts):
+                                rem = deadline_mono - time.monotonic()
+                                if rem <= 0:
+                                    abort_errors.append(f"page={page_idx}: sweep deadline exceeded")
+                                    return
+                                try:
+                                    p_data, _, p_bytes = await self.http.fetch_json_with_meta(
+                                        self.endpoint_url,
+                                        params={"page": page_idx},
+                                        stream_name=f"{self.stream_name}:p{page_idx}",
+                                        retry_budget_sec=min(rem, 15.0),
+                                        max_retries=1,
+                                    )
+                                    _, _, p_auctions = validate_page_response(
+                                        p_data,
+                                        requested_page=page_idx,
+                                        expected_last_updated=last_updated_ms,
+                                        expected_total_pages=total_pages,
+                                        max_pages=self.settings.ah_active_max_pages,
+                                    )
+                                    await _consume_page(p_auctions, p_bytes)
+                                    return
+                                except (HttpFetchError, SnapshotValidationError) as exc:
+                                    last_err = f"{type(exc).__name__}: {exc}"
+                                    if isinstance(exc, SnapshotValidationError):
+                                        # Structural/limit errors abort immediately without retry
+                                        abort_errors.append(f"page={page_idx}: {last_err}")
+                                        return
+                                    if attempt < attempts - 1:
+                                        sleep_s = min(1.0 * (attempt + 1), max(0.0, deadline_mono - time.monotonic()))
+                                        if sleep_s > 0:
+                                            await asyncio.sleep(sleep_s)
+                            abort_errors.append(f"page={page_idx}: {last_err}")
+
+                    await asyncio.gather(*(fetch_and_consume(i) for i in range(1, total_pages)))
+        except asyncio.TimeoutError:
+            abort_errors.append("Active AH sweep absolute deadline exceeded")
+        except SnapshotValidationError as exc:
+            abort_errors.append(str(exc))
+
+        if abort_errors or state["fetched_pages"] != total_pages:
             finished_ts = int(time.time())
             latency_ms = int((time.monotonic() - start_mono) * 1000)
             msg = (
-                f"Strict NBT policy rejected sweep: decoded={stats.decoded_count}, "
-                f"rejected={stats.rejected_count}, categories={stats.error_categories}"
+                f"Incomplete active AH sweep ({state['fetched_pages']}/{total_pages} pages): "
+                + "; ".join(abort_errors[:5])
             )
             self._record_snapshot_run(
-                run_id=run_id,
-                last_updated_ms=last_updated_ms,
-                started_ts=started_ts,
-                completed_ts=finished_ts,
-                total_pages=total_pages,
-                fetched_pages=fetched_pages,
-                auctions_received=stats.received,
-                auctions_decoded=stats.decoded_count,
-                auctions_rejected=stats.rejected_count,
-                auctions_missing_bytes=stats.missing_bytes_count,
-                items_aggregated=0,
-                status="DEGRADED",
-                error_message=msg,
+                run_id=run_id, last_updated_ms=last_updated_ms,
+                started_ts=started_ts, completed_ts=finished_ts,
+                total_pages=total_pages, fetched_pages=state["fetched_pages"],
+                auctions_received=state["auctions_received"],
+                auctions_decoded=state["auctions_decoded"],
+                auctions_rejected=state["auctions_rejected"],
+                auctions_missing_bytes=state["auctions_missing_bytes"],
+                items_aggregated=0, bytes_received=state["bytes_received"],
+                auctions_invalid=state["auctions_invalid"],
+                auctions_duplicate_id=state["auctions_duplicate_id"],
+                status="FAILED", error_message=msg,
             )
             self.catalog.record_run(
-                stream_name=self.stream_name,
-                started_ts=started_ts,
-                finished_ts=finished_ts,
-                status="DEGRADED",
-                http_status=200,
-                latency_ms=latency_ms,
-                pages_expected=total_pages,
-                pages_received=fetched_pages,
-                records_received=stats.received,
-                records_decoded=stats.decoded_count,
-                records_rejected=stats.rejected_count,
-                error_category="NBT_PARSE_REJECTED",
-                error_message=msg,
-                run_id=run_id,
+                stream_name=self.stream_name, started_ts=started_ts, finished_ts=finished_ts,
+                status="ERROR", http_status=200, latency_ms=latency_ms,
+                pages_expected=total_pages, pages_received=state["fetched_pages"],
+                records_received=state["auctions_received"],
+                records_decoded=state["auctions_decoded"],
+                records_rejected=state["auctions_rejected"],
+                error_category="INCOMPLETE_SWEEP", error_message=msg, run_id=run_id,
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category="INCOMPLETE_SWEEP")
+
+        if self.settings.ah_active_strict_invariants and (
+            state["auctions_invalid"] > 0 or state["auctions_duplicate_id"] > 0
+        ):
+            finished_ts = int(time.time())
+            latency_ms = int((time.monotonic() - start_mono) * 1000)
+            msg = (
+                f"Strict invariant check rejected sweep: invalid={state['auctions_invalid']}, "
+                f"duplicate_ids={state['auctions_duplicate_id']}"
+            )
+            self._record_snapshot_run(
+                run_id=run_id, last_updated_ms=last_updated_ms,
+                started_ts=started_ts, completed_ts=finished_ts,
+                total_pages=total_pages, fetched_pages=state["fetched_pages"],
+                auctions_received=state["auctions_received"],
+                auctions_decoded=state["auctions_decoded"],
+                auctions_rejected=state["auctions_rejected"],
+                auctions_missing_bytes=state["auctions_missing_bytes"],
+                items_aggregated=0, bytes_received=state["bytes_received"],
+                auctions_invalid=state["auctions_invalid"],
+                auctions_duplicate_id=state["auctions_duplicate_id"],
+                status="DEGRADED", error_message=msg,
+            )
+            self.catalog.record_run(
+                stream_name=self.stream_name, started_ts=started_ts, finished_ts=finished_ts,
+                status="DEGRADED", http_status=200, latency_ms=latency_ms,
+                pages_expected=total_pages, pages_received=state["fetched_pages"],
+                records_received=state["auctions_received"],
+                records_decoded=state["auctions_decoded"],
+                records_rejected=state["auctions_rejected"] + state["auctions_invalid"] + state["auctions_duplicate_id"],
+                error_category="INVARIANT_VIOLATION", error_message=msg, run_id=run_id,
+            )
+            return PollResult(status="DEGRADED", rows_written=0, error_category="INVARIANT_VIOLATION")
+
+        if self.settings.ah_active_strict_nbt and state["auctions_rejected"] > 0:
+            finished_ts = int(time.time())
+            latency_ms = int((time.monotonic() - start_mono) * 1000)
+            msg = (
+                f"Strict NBT policy rejected sweep: decoded={state['auctions_decoded']}, "
+                f"rejected={state['auctions_rejected']}"
+            )
+            self._record_snapshot_run(
+                run_id=run_id, last_updated_ms=last_updated_ms,
+                started_ts=started_ts, completed_ts=finished_ts,
+                total_pages=total_pages, fetched_pages=state["fetched_pages"],
+                auctions_received=state["auctions_received"],
+                auctions_decoded=state["auctions_decoded"],
+                auctions_rejected=state["auctions_rejected"],
+                auctions_missing_bytes=state["auctions_missing_bytes"],
+                items_aggregated=0, bytes_received=state["bytes_received"],
+                auctions_invalid=state["auctions_invalid"],
+                auctions_duplicate_id=state["auctions_duplicate_id"],
+                status="DEGRADED", error_message=msg,
+            )
+            self.catalog.record_run(
+                stream_name=self.stream_name, started_ts=started_ts, finished_ts=finished_ts,
+                status="DEGRADED", http_status=200, latency_ms=latency_ms,
+                pages_expected=total_pages, pages_received=state["fetched_pages"],
+                records_received=state["auctions_received"],
+                records_decoded=state["auctions_decoded"],
+                records_rejected=state["auctions_rejected"],
+                error_category="NBT_PARSE_REJECTED", error_message=msg, run_id=run_id,
+            )
+            return PollResult(status="DEGRADED", rows_written=0, error_category="NBT_PARSE_REJECTED")
 
         snap_ts = last_updated_ms // 1000
         item_keys = self.catalog.ensure_items(grouped.keys(), source="AH", now_ts=snap_ts)
@@ -741,9 +826,8 @@ class ActiveAuctionsPoller:
             )
 
         finished_ts = int(time.time())
-        run_status = "COMPLETE" if stats.rejected_count == 0 else "DEGRADED"
+        run_status = "COMPLETE" if state["auctions_rejected"] == 0 else "DEGRADED"
 
-        # Publish snapshot rows + run manifest in hot_buffer.db BEFORE advancing catalog checkpoint
         with write_tx(self.hot_conn):
             self.hot_conn.executemany(
                 """
@@ -760,8 +844,9 @@ class ActiveAuctionsPoller:
                     run_id, last_updated_ms, started_ts, completed_ts,
                     total_pages, fetched_pages, auctions_received,
                     auctions_decoded, auctions_rejected, auctions_missing_bytes,
-                    items_aggregated, status, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    items_aggregated, bytes_received, auctions_invalid,
+                    auctions_duplicate_id, status, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -769,18 +854,20 @@ class ActiveAuctionsPoller:
                     started_ts,
                     finished_ts,
                     total_pages,
-                    fetched_pages,
-                    stats.received,
-                    stats.decoded_count,
-                    stats.rejected_count,
-                    stats.missing_bytes_count,
+                    state["fetched_pages"],
+                    state["auctions_received"],
+                    state["auctions_decoded"],
+                    state["auctions_rejected"],
+                    state["auctions_missing_bytes"],
                     len(rows),
+                    state["bytes_received"],
+                    state["auctions_invalid"],
+                    state["auctions_duplicate_id"],
                     run_status,
                     None,
                 ),
             )
 
-        # Advance checkpoint ONLY after hot commit succeeded
         self.catalog.set_stream_state(
             self.stream_name,
             last_updated_ms=last_updated_ms,
@@ -788,19 +875,20 @@ class ActiveAuctionsPoller:
             updated_ts=finished_ts,
         )
         latency_ms = int((time.monotonic() - start_mono) * 1000)
+        final_status = "OK" if run_status == "COMPLETE" else "DEGRADED"
         self.catalog.record_run(
             stream_name=self.stream_name,
             started_ts=started_ts,
             finished_ts=finished_ts,
-            status="OK" if run_status == "COMPLETE" else "DEGRADED",
+            status=final_status,
             http_status=200,
             latency_ms=latency_ms,
             pages_expected=total_pages,
-            pages_received=fetched_pages,
-            records_received=stats.received,
-            records_decoded=stats.decoded_count,
-            records_rejected=stats.rejected_count,
+            pages_received=state["fetched_pages"],
+            records_received=state["auctions_received"],
+            records_decoded=state["auctions_decoded"],
+            records_rejected=state["auctions_rejected"],
             rows_inserted=len(rows),
             run_id=run_id,
         )
-        return len(rows)
+        return PollResult(status=final_status, rows_written=len(rows))

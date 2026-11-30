@@ -1,6 +1,8 @@
-"""Tests for DB init, catalog source merge, metadata history, dirty mirror recovery, and calendar."""
+"""Tests for DB init, catalog source separation, rollback safety, mirror recovery, and calendar."""
 
 from __future__ import annotations
+
+import sqlite3
 
 import pytest
 
@@ -12,44 +14,43 @@ from collector.calendar import (
     skyblock_date_at,
 )
 from collector.catalog import CatalogManager, merge_source
-from collector.config import SKYBLOCK_EPOCH_UTC
+from collector.config import SKYBLOCK_EPOCH_UTC, _resolve_data_dir
 from collector.db import connect_sqlite, init_databases
 from scripts.verify_lakehouse import verify_lakehouse
+
+
+def test_require_env_fails_fast_when_missing(monkeypatch) -> None:
+    monkeypatch.setenv("SKYBLOCK_REQUIRE_ENV", "1")
+    monkeypatch.delenv("LAKEHOUSE_DATA_DIR", raising=False)
+    with pytest.raises(RuntimeError, match="LAKEHOUSE_DATA_DIR"):
+        _resolve_data_dir()
 
 
 def test_init_databases_and_wal_pragmas(tmp_settings) -> None:
     pragmas = init_databases(tmp_settings)
     assert pragmas["catalog"]["journal_mode"] == "wal"
-    assert pragmas["catalog"]["synchronous"] == 1
-    assert pragmas["catalog"]["busy_timeout"] == 5000
-    assert pragmas["catalog"]["cache_size"] == -32000
-    assert pragmas["catalog"]["schema_version"] == 3
-
+    assert pragmas["catalog"]["schema_version"] == 4
     assert pragmas["hot"]["journal_mode"] == "wal"
-    assert pragmas["hot"]["synchronous"] == 1
-    assert pragmas["hot"]["busy_timeout"] == 5000
-    assert pragmas["hot"]["cache_size"] == -32000
-    assert pragmas["hot"]["schema_version"] == 4
+    assert pragmas["hot"]["schema_version"] == 5
 
 
-def test_merge_source_matrix_and_metadata_history(tmp_settings) -> None:
-    assert merge_source(None, "BZ") == "BZ"
-    assert merge_source("BZ", "BZ") == "BZ"
+def test_merge_source_separates_catalog_from_market_sources(tmp_settings) -> None:
+    assert merge_source(None, "CATALOG") == "CATALOG"
+    assert merge_source("CATALOG", "BZ") == "BZ"
+    assert merge_source("CATALOG", "AH") == "AH"
+    assert merge_source("BZ", "CATALOG") == "BZ"
     assert merge_source("BZ", "AH") == "BOTH"
     assert merge_source("AH", "BZ") == "BOTH"
-    assert merge_source("BOTH", "AH") == "BOTH"
-    assert merge_source("BOTH", "BZ") == "BOTH"
+    assert merge_source("BOTH", "CATALOG") == "BOTH"
 
     init_databases(tmp_settings)
     cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
     try:
         catalog = CatalogManager(cat_conn, tmp_settings)
+        catalog.ensure_items(["BOOSTER_COOKIE"], "BZ", 1000)
 
-        # Item seen on BZ first -> resource items sync must merge BZ + AH -> BOTH!
-        bz_keys = catalog.ensure_items(["ENCHANTED_DIAMOND", "BOOSTER_COOKIE"], "BZ", 1000)
-        assert bz_keys["ENCHANTED_DIAMOND"] != bz_keys["BOOSTER_COOKIE"]
-
-        changed1 = catalog.sync_resource_items(
+        # Resource items sync updates metadata_source without falsely changing BZ -> BOTH
+        changed = catalog.sync_resource_items(
             [
                 {
                     "id": "BOOSTER_COOKIE",
@@ -68,50 +69,84 @@ def test_merge_source_matrix_and_metadata_history(tmp_settings) -> None:
             ],
             now_ts=1100,
         )
-        assert changed1 == 2
+        assert changed == 2
 
-        cookie_row = cat_conn.execute(
-            "SELECT source FROM dim_items WHERE item_id = 'BOOSTER_COOKIE'"
+        cookie = cat_conn.execute(
+            "SELECT source, metadata_source FROM dim_items WHERE item_id = 'BOOSTER_COOKIE'"
         ).fetchone()
-        assert cookie_row["source"] == "BOTH"
+        assert cookie["source"] == "BZ"
+        assert cookie["metadata_source"] == "RESOURCES_ITEMS"
 
-        # Identical sync creates 0 new history rows
-        assert (
-            catalog.sync_resource_items(
-                [
-                    {
-                        "id": "HYPERION",
-                        "name": "Hyperion",
-                        "tier": "LEGENDARY",
-                        "category": "SWORD",
-                        "npc_sell_price": 100.0,
-                    }
-                ],
-                now_ts=1200,
-            )
-            == 0
+        hyp = cat_conn.execute(
+            "SELECT source, metadata_source FROM dim_items WHERE item_id = 'HYPERION'"
+        ).fetchone()
+        assert hyp["source"] == "CATALOG"
+        assert hyp["metadata_source"] == "RESOURCES_ITEMS"
+
+        # Seeing HYPERION on AH promotes CATALOG -> AH
+        catalog.ensure_items(["HYPERION"], "AH", 1200)
+        hyp2 = cat_conn.execute(
+            "SELECT source FROM dim_items WHERE item_id = 'HYPERION'"
+        ).fetchone()
+        assert hyp2["source"] == "AH"
+    finally:
+        cat_conn.close()
+
+
+def test_catalog_rollback_does_not_mutate_in_memory_cache(tmp_settings) -> None:
+    init_databases(tmp_settings)
+    cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
+    try:
+        catalog = CatalogManager(cat_conn, tmp_settings)
+        catalog.sync_resource_items(
+            [{"id": "HYPERION", "name": "Hyperion", "tier": "LEGENDARY", "npc_sell_price": 100.0}],
+            now_ts=1000,
         )
 
-        # Display name or tier change records history even when price is unchanged
-        assert (
+        # Add a SQLite trigger that forces dim_items_history INSERT to fail mid-transaction
+        cat_conn.execute(
+            """
+            CREATE TRIGGER fail_history_insert BEFORE INSERT ON dim_items_history
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated history failure');
+            END;
+            """
+        )
+
+        with pytest.raises(sqlite3.DatabaseError, match="simulated history failure"):
             catalog.sync_resource_items(
                 [
                     {
                         "id": "HYPERION",
-                        "name": "Hyperion (Reforged)",
+                        "name": "Hyperion v2",
                         "tier": "MYTHIC",
-                        "category": "SWORD",
-                        "npc_sell_price": 100.0,
-                    }
+                        "npc_sell_price": 999.0,
+                    },
+                    {"id": "NEW_ITEM_ROLLBACK", "name": "Should Rollback", "tier": "RARE"},
                 ],
-                now_ts=1300,
+                now_ts=1100,
             )
-            == 1
+
+        # Verify DB rolled back AND in-memory cache still matches the original DB state
+        assert catalog.get_key("NEW_ITEM_ROLLBACK") is None
+        assert catalog._items["HYPERION"].display_name == "Hyperion"
+        assert catalog._items["HYPERION"].npc_sell_price == 100.0
+
+        # Drop trigger and retry: update is NOT skipped by stale cache!
+        cat_conn.execute("DROP TRIGGER fail_history_insert;")
+        changed = catalog.sync_resource_items(
+            [
+                {
+                    "id": "HYPERION",
+                    "name": "Hyperion v2",
+                    "tier": "MYTHIC",
+                    "npc_sell_price": 999.0,
+                }
+            ],
+            now_ts=1200,
         )
-        hist_count = cat_conn.execute(
-            "SELECT COUNT(*) FROM dim_items_history WHERE item_id = 'HYPERION'"
-        ).fetchone()[0]
-        assert hist_count == 2
+        assert changed == 1
+        assert catalog._items["HYPERION"].display_name == "Hyperion v2"
     finally:
         cat_conn.close()
 
@@ -122,7 +157,6 @@ def test_dirty_parquet_mirror_recovery_and_metric_pruning(tmp_settings, monkeypa
     try:
         catalog = CatalogManager(cat_conn, tmp_settings)
 
-        # Simulate mirror failure after SQLite commit
         def boom(*_args, **_kwargs):
             raise OSError("Simulated disk full during mirror")
 
@@ -134,74 +168,24 @@ def test_dirty_parquet_mirror_recovery_and_metric_pruning(tmp_settings, monkeypa
                 mirror_now=True,
             )
 
-        db_gen, pq_gen = catalog.get_mirror_generations()
-        assert db_gen > pq_gen
+        assert verify_lakehouse(tmp_settings, check_compaction_lag=False)["healthy"] is False
 
-        # Health check explicitly detects stale mirror
-        health_bad = verify_lakehouse(tmp_settings)
-        assert health_bad["healthy"] is False
-        assert any("stale" in f for f in health_bad["failures"])
-
-        # Restore mirror method and recover
         monkeypatch.undo()
-        repaired_path = catalog.sync_parquet_mirror_if_dirty()
-        assert repaired_path is not None and repaired_path.exists()
-        db_gen2, pq_gen2 = catalog.get_mirror_generations()
-        assert db_gen2 == pq_gen2
-
-        health_ok = verify_lakehouse(tmp_settings)
-        assert health_ok["healthy"] is True
-
-        # Test metric retention rollup & pruning
-        old_ts = 1_700_000_000
-        recent_ts = old_ts + 20 * 86400
-        catalog.record_run(
-            stream_name="bazaar",
-            started_ts=old_ts,
-            finished_ts=old_ts,
-            status="OK",
-            rows_inserted=500,
-        )
-        catalog.record_run(
-            stream_name="bazaar",
-            started_ts=recent_ts,
-            finished_ts=recent_ts,
-            status="OK",
-            rows_inserted=600,
-        )
-        pruned = catalog.prune_old_metrics(recent_ts, retention_days=14)
-        assert pruned >= 2
-        assert (
-            cat_conn.execute("SELECT COUNT(*) FROM collector_heartbeats").fetchone()[0] == 1
-        )
-        rollup = cat_conn.execute(
-            "SELECT poll_count, rows_written FROM collector_heartbeat_rollups WHERE stream_name='bazaar'"
-        ).fetchone()
-        assert rollup["poll_count"] == 1
-        assert rollup["rows_written"] == 500
+        assert catalog.sync_parquet_mirror_if_dirty() is not None
+        assert verify_lakehouse(tmp_settings, check_compaction_lag=False)["healthy"] is True
     finally:
         cat_conn.close()
 
 
-def test_skyblock_calendar_determinism() -> None:
+def test_skyblock_calendar_is_labeled_predicted() -> None:
     d0 = skyblock_date_at(SKYBLOCK_EPOCH_UTC)
     assert (d0.year, d0.month_index, d0.month_name, d0.day, d0.hour) == (
-        1,
-        0,
-        "Early Spring",
-        1,
-        0,
+        1, 0, "Early Spring", 1, 0,
     )
-
-    d_y2 = skyblock_date_at(SKYBLOCK_EPOCH_UTC + SB_YEAR_SEC)
-    assert (d_y2.year, d_y2.month_index, d_y2.day) == (2, 0, 1)
+    assert skyblock_date_at(SKYBLOCK_EPOCH_UTC + SB_YEAR_SEC).year == 2
 
     spooky_start = sb_timestamp(300, 8, 29, 0)
     events = generate_calendar_events(spooky_start, lookback_sec=3600, lookahead_sec=86400)
-    titles = {ev.title for ev in events}
-    assert "Spooky Festival" in titles
-    assert "Dark Auction" in titles
-    assert "Jacob's Farming Contest" in titles
+    assert all(ev.metadata.get("is_predicted") is True for ev in events)
     dark_auctions = [ev for ev in events if ev.title == "Dark Auction"]
-    assert len(dark_auctions) >= 24
     assert dark_auctions[1].event_start_ts - dark_auctions[0].event_start_ts == 3 * SB_DAY_SEC

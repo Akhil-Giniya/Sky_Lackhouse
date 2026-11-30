@@ -1,4 +1,4 @@
-"""Event, Election, Fire Sale, News, Bingo, Items Catalog, and Calendar pollers."""
+"""Event, idempotent Election, Fire Sale, News, Bingo, Items Catalog, and Calendar pollers."""
 
 from __future__ import annotations
 
@@ -14,14 +14,24 @@ from ..catalog import CatalogManager
 from ..config import HYPIXEL_ENDPOINTS
 from ..db import write_tx
 from ..http_client import HttpFetchError, ResilientHttpClient
+from .base import PollResult
 
 
 def _canonical_hash(obj: Any) -> str:
     return xxhash.xxh64(orjson.dumps(obj, option=orjson.OPT_SORT_KEYS)).hexdigest()
 
 
+def _error_poll_result(exc: HttpFetchError) -> PollResult:
+    return PollResult(
+        status=exc.status,
+        rows_written=0,
+        error_category=exc.error_category,
+        retry_after_sec=exc.retry_after_sec,
+    )
+
+
 class ElectionPoller:
-    """Polls /v2/resources/skyblock/election every 5m and writes CDC mayor/election states."""
+    """Polls /v2/resources/skyblock/election with idempotent hot-DB replay protection."""
 
     stream_name = "election"
 
@@ -37,7 +47,7 @@ class ElectionPoller:
         self.hot_conn = hot_conn
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["election"]
 
-    async def poll_once(self) -> int:
+    async def poll_once(self) -> PollResult:
         started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
@@ -54,9 +64,9 @@ class ElectionPoller:
                 error_category=exc.error_category,
                 error_message=exc.message,
             )
-            return 0
+            return _error_poll_result(exc)
 
-        if not payload.get("success", False):
+        if not payload.get("success", False) or not isinstance(payload.get("mayor"), dict):
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
@@ -64,12 +74,12 @@ class ElectionPoller:
                 status="ERROR",
                 http_status=200,
                 latency_ms=latency_ms,
-                error_category="API_SUCCESS_FALSE",
-                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="INVALID_SCHEMA",
+                error_message=f"Invalid election payload: {payload.get('cause', 'missing mayor')}",
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category="INVALID_SCHEMA")
 
-        mayor = payload.get("mayor") or {}
+        mayor = payload["mayor"]
         current = payload.get("current")
         state_obj = {"mayor": mayor, "current": current}
         payload_hash = _canonical_hash(state_obj)
@@ -84,7 +94,30 @@ class ElectionPoller:
                 http_status=200,
                 latency_ms=latency_ms,
             )
-            return 0
+            return PollResult(status="SKIPPED_CACHED", rows_written=0)
+
+        # Idempotency guard inside hot_buffer.db against crash between hot commit & catalog checkpoint
+        latest_row = self.hot_conn.execute(
+            "SELECT payload_hash FROM event_mayor_states ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+        if latest_row is not None and str(latest_row["payload_hash"]) == payload_hash:
+            finished_ts = int(time.time())
+            self.catalog.set_stream_state(
+                self.stream_name,
+                last_updated_ms=None,
+                payload_hash=payload_hash,
+                updated_ts=finished_ts,
+            )
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=finished_ts,
+                status="SKIPPED_CACHED",
+                http_status=200,
+                latency_ms=latency_ms,
+                rows_ignored_duplicate=1,
+            )
+            return PollResult(status="SKIPPED_CACHED", rows_written=0)
 
         election_info = mayor.get("election") or {}
         sb_year = int(
@@ -154,7 +187,7 @@ class ElectionPoller:
             records_decoded=1,
             rows_inserted=1,
         )
-        return 1
+        return PollResult(status="OK", rows_written=1)
 
 
 class FireSalesPoller:
@@ -174,7 +207,7 @@ class FireSalesPoller:
         self.hot_conn = hot_conn
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["firesales"]
 
-    async def poll_once(self) -> int:
+    async def poll_once(self) -> PollResult:
         started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
@@ -191,9 +224,10 @@ class FireSalesPoller:
                 error_category=exc.error_category,
                 error_message=exc.message,
             )
-            return 0
+            return _error_poll_result(exc)
 
-        if not payload.get("success", False):
+        sales = payload.get("sales")
+        if not payload.get("success", False) or not isinstance(sales, list):
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
@@ -201,12 +235,11 @@ class FireSalesPoller:
                 status="ERROR",
                 http_status=200,
                 latency_ms=latency_ms,
-                error_category="API_SUCCESS_FALSE",
-                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="INVALID_SCHEMA",
+                error_message=f"Invalid firesales response: {payload.get('cause', 'bad schema')}",
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category="INVALID_SCHEMA")
 
-        sales: list[dict[str, Any]] = payload.get("sales") or []
         payload_hash = _canonical_hash(sales)
         _, prev_hash = self.catalog.get_stream_state(self.stream_name)
         if prev_hash == payload_hash:
@@ -219,10 +252,12 @@ class FireSalesPoller:
                 latency_ms=latency_ms,
                 records_received=len(sales),
             )
-            return 0
+            return PollResult(status="SKIPPED_CACHED", rows_written=0)
 
         rows: list[tuple[Any, ...]] = []
         for sale in sales:
+            if not isinstance(sale, dict):
+                continue
             item_id = str(sale.get("item_id") or "UNKNOWN")
             start_ms = int(sale.get("start") or 0)
             end_ms = int(sale.get("end") or 0)
@@ -276,7 +311,7 @@ class FireSalesPoller:
             rows_inserted=written,
             rows_ignored_duplicate=len(rows) - written,
         )
-        return written
+        return PollResult(status="OK", rows_written=written)
 
 
 class NewsPoller:
@@ -296,7 +331,7 @@ class NewsPoller:
         self.hot_conn = hot_conn
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["news"]
 
-    async def poll_once(self) -> int:
+    async def poll_once(self) -> PollResult:
         started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
@@ -315,9 +350,10 @@ class NewsPoller:
                 error_category=exc.error_category,
                 error_message=exc.message,
             )
-            return 0
+            return _error_poll_result(exc)
 
-        if not payload.get("success", False):
+        items = payload.get("items")
+        if not payload.get("success", False) or not isinstance(items, list):
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
@@ -325,14 +361,15 @@ class NewsPoller:
                 status="ERROR",
                 http_status=200,
                 latency_ms=latency_ms,
-                error_category="API_SUCCESS_FALSE",
-                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="INVALID_SCHEMA",
+                error_message=f"Invalid news payload: {payload.get('cause', 'bad schema')}",
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category="INVALID_SCHEMA")
 
-        items: list[dict[str, Any]] = payload.get("items") or []
         rows: list[tuple[Any, ...]] = []
         for entry in items:
+            if not isinstance(entry, dict):
+                continue
             title = str(entry.get("title") or "")
             text = str(entry.get("text") or "")
             digest = _canonical_hash((title, text))
@@ -364,11 +401,12 @@ class NewsPoller:
                 )
                 written = self.hot_conn.total_changes - before
 
+        status = "OK" if written > 0 else "SKIPPED_CACHED"
         self.catalog.record_run(
             stream_name=self.stream_name,
             started_ts=started_ts,
             finished_ts=int(time.time()),
-            status="OK" if written > 0 else "SKIPPED_CACHED",
+            status=status,
             http_status=200,
             latency_ms=latency_ms,
             records_received=len(items),
@@ -376,7 +414,7 @@ class NewsPoller:
             rows_inserted=written,
             rows_ignored_duplicate=len(rows) - written,
         )
-        return written
+        return PollResult(status=status, rows_written=written)
 
 
 class BingoPoller:
@@ -396,7 +434,7 @@ class BingoPoller:
         self.hot_conn = hot_conn
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["bingo"]
 
-    async def poll_once(self) -> int:
+    async def poll_once(self) -> PollResult:
         started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
@@ -413,9 +451,14 @@ class BingoPoller:
                 error_category=exc.error_category,
                 error_message=exc.message,
             )
-            return 0
+            return _error_poll_result(exc)
 
-        if not payload.get("success", False):
+        goals = payload.get("goals")
+        if (
+            not payload.get("success", False)
+            or payload.get("id") is None
+            or not isinstance(goals, list)
+        ):
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
@@ -423,13 +466,12 @@ class BingoPoller:
                 status="ERROR",
                 http_status=200,
                 latency_ms=latency_ms,
-                error_category="API_SUCCESS_FALSE",
-                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="INVALID_SCHEMA",
+                error_message=f"Invalid bingo payload: {payload.get('cause', 'bad schema')}",
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category="INVALID_SCHEMA")
 
-        bingo_id = payload.get("id")
-        goals = payload.get("goals") or []
+        bingo_id = payload["id"]
         state_obj = {
             "id": bingo_id,
             "name": payload.get("name"),
@@ -447,7 +489,7 @@ class BingoPoller:
                 http_status=200,
                 latency_ms=latency_ms,
             )
-            return 0
+            return PollResult(status="SKIPPED_CACHED", rows_written=0)
 
         start_ms = int(payload.get("start") or 0)
         end_ms = int(payload.get("end") or 0)
@@ -499,11 +541,11 @@ class BingoPoller:
             rows_inserted=written,
             rows_ignored_duplicate=1 - written,
         )
-        return written
+        return PollResult(status="OK", rows_written=written)
 
 
 class ItemsCatalogPoller:
-    """Polls /v2/resources/skyblock/items every 6h and versions dim_items updates."""
+    """Polls /v2/resources/skyblock/items every 6h with strict schema checks."""
 
     stream_name = "items"
 
@@ -517,7 +559,7 @@ class ItemsCatalogPoller:
         self.catalog = catalog
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["items"]
 
-    async def poll_once(self) -> int:
+    async def poll_once(self) -> PollResult:
         started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
@@ -534,9 +576,17 @@ class ItemsCatalogPoller:
                 error_category=exc.error_category,
                 error_message=exc.message,
             )
-            return 0
+            return _error_poll_result(exc)
 
-        if not payload.get("success", False):
+        raw_lu = payload.get("lastUpdated")
+        items = payload.get("items")
+        if (
+            not payload.get("success", False)
+            or not isinstance(raw_lu, int)
+            or isinstance(raw_lu, bool)
+            or raw_lu <= 0
+            or not isinstance(items, list)
+        ):
             self.catalog.record_run(
                 stream_name=self.stream_name,
                 started_ts=started_ts,
@@ -544,15 +594,14 @@ class ItemsCatalogPoller:
                 status="ERROR",
                 http_status=200,
                 latency_ms=latency_ms,
-                error_category="API_SUCCESS_FALSE",
-                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="INVALID_SCHEMA",
+                error_message=f"Invalid items payload: lastUpdated={raw_lu!r}",
             )
-            return 0
+            return PollResult(status="ERROR", rows_written=0, error_category="INVALID_SCHEMA")
 
-        last_updated_ms = int(payload.get("lastUpdated") or 0)
+        last_updated_ms = raw_lu
         prev_ms, _ = self.catalog.get_stream_state(self.stream_name)
-        if last_updated_ms and prev_ms == last_updated_ms:
-            # Repair dirty Parquet mirror even on cached item responses
+        if prev_ms == last_updated_ms:
             self.catalog.sync_parquet_mirror_if_dirty()
             self.catalog.record_run(
                 stream_name=self.stream_name,
@@ -562,14 +611,13 @@ class ItemsCatalogPoller:
                 http_status=200,
                 latency_ms=latency_ms,
             )
-            return 0
+            return PollResult(status="SKIPPED_CACHED", rows_written=0)
 
-        items: list[dict[str, Any]] = payload.get("items") or []
         versioned = self.catalog.sync_resource_items(items, now_ts=started_ts)
         finished_ts = int(time.time())
         self.catalog.set_stream_state(
             self.stream_name,
-            last_updated_ms=last_updated_ms or None,
+            last_updated_ms=last_updated_ms,
             payload_hash=None,
             updated_ts=finished_ts,
         )
@@ -584,11 +632,11 @@ class ItemsCatalogPoller:
             records_decoded=len(items),
             rows_inserted=versioned,
         )
-        return versioned
+        return PollResult(status="OK", rows_written=versioned)
 
 
 class CalendarPoller:
-    """Local deterministic SkyBlock Clock generator (every 5m)."""
+    """Local predicted SkyBlock Clock generator (every 5m)."""
 
     stream_name = "calendar"
 
@@ -600,7 +648,7 @@ class CalendarPoller:
         self.catalog = catalog
         self.hot_conn = hot_conn
 
-    async def poll_once(self, now_ts: int | None = None) -> int:
+    async def poll_once(self, now_ts: int | None = None) -> PollResult:
         ts = now_ts if now_ts is not None else int(time.time())
         events = generate_calendar_events(ts)
         rows = [
@@ -631,15 +679,16 @@ class CalendarPoller:
                 )
                 written = self.hot_conn.total_changes - before
 
+        status = "OK" if written > 0 else "SKIPPED_CACHED"
         self.catalog.record_run(
             stream_name=self.stream_name,
             started_ts=ts,
             finished_ts=ts,
-            status="OK" if written > 0 else "SKIPPED_CACHED",
+            status=status,
             latency_ms=0,
             records_received=len(events),
             records_decoded=len(rows),
             rows_inserted=written,
             rows_ignored_duplicate=len(rows) - written,
         )
-        return written
+        return PollResult(status=status, rows_written=written)

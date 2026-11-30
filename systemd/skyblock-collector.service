@@ -8,8 +8,9 @@ Type=simple
 User=skyblock
 Group=skyblock
 WorkingDirectory=/opt/skyblock/app
-EnvironmentFile=-/etc/skyblock-lakehouse.env
 Environment=PYTHONUNBUFFERED=1
+Environment=SKYBLOCK_REQUIRE_ENV=1
+EnvironmentFile=/etc/skyblock-lakehouse.env
 ExecStart=/opt/skyblock/app/.venv/bin/python -m collector.main
 Restart=on-failure
 RestartSec=10
@@ -19,7 +20,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/mnt/lakehouse
+ReadWritePaths=/mnt/lakehouse /var/cache/skyblock-duckdb
 StandardOutput=journal
 StandardError=journal
 

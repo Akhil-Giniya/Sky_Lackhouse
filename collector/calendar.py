@@ -1,4 +1,4 @@
-"""Deterministic SkyBlock Calendar generator anchored to SkyBlock Epoch 1560275700 UTC."""
+"""Predicted SkyBlock Calendar generator anchored to SkyBlock Epoch 1560275700 UTC."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .config import SKYBLOCK_EPOCH_UTC
 
+CALENDAR_RULE_VERSION = "1.0"
 SB_HOUR_SEC = 50
 SB_DAY_SEC = 1200  # 20 real minutes
 SB_MONTH_DAYS = 31
@@ -42,7 +43,7 @@ class SkyBlockDate:
 
 @dataclass(frozen=True)
 class CalendarEvent:
-    """Deterministic recurring SkyBlock event window."""
+    """Predicted recurring SkyBlock event window."""
 
     event_id: str
     event_start_ts: int
@@ -87,12 +88,17 @@ def generate_calendar_events(
     lookback_sec: int = 3600,
     lookahead_sec: int = 86400,
 ) -> list[CalendarEvent]:
-    """Generate active and upcoming recurring SkyBlock events within [now-lookback, now+lookahead]."""
+    """Generate predicted active and upcoming recurring SkyBlock events."""
     win_start = max(SKYBLOCK_EPOCH_UTC, now_ts - lookback_sec)
     win_end = now_ts + lookahead_sec
     events: list[CalendarEvent] = []
 
-    # 1. Dark Auction: every 3 SB days (3600s) starting at SKYBLOCK_EPOCH_UTC, ~5 min duration.
+    base_meta = {
+        "is_predicted": True,
+        "rule_version": CALENDAR_RULE_VERSION,
+        "source": "local_skyblock_clock_estimate",
+    }
+
     da_period = 3 * SB_DAY_SEC
     da_idx_start = max(0, (win_start - SKYBLOCK_EPOCH_UTC) // da_period)
     da_idx_end = (win_end - SKYBLOCK_EPOCH_UTC) // da_period
@@ -108,6 +114,7 @@ def generate_calendar_events(
                     event_end_ts=end_ts,
                     title="Dark Auction",
                     metadata={
+                        **base_meta,
                         "category": "DARK_AUCTION",
                         "sb_year": sb.year,
                         "sb_month": sb.month_name,
@@ -116,7 +123,6 @@ def generate_calendar_events(
                 )
             )
 
-    # 2. Jacob's Farming Contest: every 3 SB days (3600s), offset +1 SB day (+1200s), lasts 1 SB day.
     jacob_offset = SKYBLOCK_EPOCH_UTC + SB_DAY_SEC
     if win_end >= jacob_offset:
         j_idx_start = max(0, (win_start - jacob_offset) // da_period)
@@ -133,6 +139,7 @@ def generate_calendar_events(
                         event_end_ts=end_ts,
                         title="Jacob's Farming Contest",
                         metadata={
+                            **base_meta,
                             "category": "JACOB_CONTEST",
                             "sb_year": sb.year,
                             "sb_month": sb.month_name,
@@ -141,7 +148,6 @@ def generate_calendar_events(
                     )
                 )
 
-    # 3. Annual / semi-annual SkyBlock events across spanned SkyBlock years
     first_year = skyblock_date_at(win_start).year
     last_year = skyblock_date_at(win_end).year
     for sb_year in range(first_year, last_year + 1):
@@ -164,6 +170,7 @@ def generate_calendar_events(
                         event_end_ts=end_ts,
                         title=title,
                         metadata={
+                            **base_meta,
                             "category": slug,
                             "sb_year": sb_year,
                             "sb_month": SB_MONTH_NAMES[month_idx],
@@ -175,4 +182,3 @@ def generate_calendar_events(
 
     events.sort(key=lambda ev: (ev.event_start_ts, ev.event_id))
     return events
-

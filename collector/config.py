@@ -34,22 +34,41 @@ POLL_INTERVALS_SEC: dict[str, int] = {
 }
 
 
+def _resolve_data_dir() -> Path:
+    require_env = os.environ.get("SKYBLOCK_REQUIRE_ENV", "").strip().lower() in ("1", "true", "yes")
+    env_val = os.environ.get("LAKEHOUSE_DATA_DIR", "").strip()
+    if require_env and not env_val:
+        raise RuntimeError(
+            "SKYBLOCK_REQUIRE_ENV is set, but LAKEHOUSE_DATA_DIR is missing or empty"
+        )
+    return Path(env_val) if env_val else (PROJECT_ROOT / "data")
+
+
+def _default_duckdb_ext_dir() -> Path | None:
+    require_env = os.environ.get("SKYBLOCK_REQUIRE_ENV", "").strip().lower() in ("1", "true", "yes")
+    env_dir = os.environ.get("DUCKDB_EXTENSION_DIR", "").strip()
+    if require_env and not env_dir:
+        raise RuntimeError(
+            "SKYBLOCK_REQUIRE_ENV is set, but DUCKDB_EXTENSION_DIR is missing or empty"
+        )
+    if env_dir:
+        return Path(env_dir)
+    local_ext = PROJECT_ROOT / ".duckdb_extensions"
+    if local_ext.exists():
+        return local_ext
+    return None
+
+
 @dataclass(frozen=True)
 class Settings:
-    """Runtime paths, bounded HTTP/NBT limits, retention, and polling parameters."""
+    """Runtime paths, bounded HTTP/NBT/snapshot limits, retention, and polling parameters."""
 
     project_root: Path = PROJECT_ROOT
-    data_dir: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("LAKEHOUSE_DATA_DIR", str(PROJECT_ROOT / "data"))
-        )
-    )
+    data_dir: Path = field(default_factory=_resolve_data_dir)
     hypixel_api_key: str | None = field(
         default_factory=lambda: os.environ.get("HYPIXEL_API_KEY") or None
     )
-    duckdb_extension_dir: Path | None = field(
-        default_factory=lambda: _default_duckdb_ext_dir()
-    )
+    duckdb_extension_dir: Path | None = field(default_factory=_default_duckdb_ext_dir)
 
     # HTTP & rate limiting
     http_timeout_sec: float = 15.0
@@ -60,14 +79,18 @@ class Settings:
     http_global_max_concurrency: int = 8
     backoff_schedule_sec: tuple[float, ...] = (2.0, 4.0, 8.0, 30.0)
 
-    # Ended & Active AH policy
+    # Ended & Active AH policy + whole-snapshot bounds
     ah_ended_retry_budget_sec: float = 20.0
-    ah_ended_dedup_ttl_sec: int = 300
+    ah_ended_retention_window_sec: int = 60
     ah_active_max_concurrency: int = 6
     ah_active_max_pages: int = 250
+    ah_active_max_total_bytes: int = 128 * 1024 * 1024
+    ah_active_max_auctions: int = 200_000
+    ah_active_max_decoded_bytes: int = 256 * 1024 * 1024
     ah_active_page_retries: int = 2
     ah_active_sweep_deadline_sec: float = 120.0
     ah_active_strict_nbt: bool = True
+    ah_active_strict_invariants: bool = True
 
     # NBT & dead-letter bounds
     nbt_worker_threads: int = 4
@@ -80,6 +103,7 @@ class Settings:
 
     # Compaction & observability
     compaction_chunk_size: int = 10000
+    compaction_lag_alert_hours: int = 6
     heartbeat_retention_days: int = 14
     compaction_batch_retention_days: int = 30
     stale_stream_grace_multiplier: float = 2.5
@@ -116,6 +140,10 @@ class Settings:
     def compaction_lock_path(self) -> Path:
         return self.data_dir / "compaction.lock"
 
+    @property
+    def collector_lock_path(self) -> Path:
+        return self.data_dir / "collector.lock"
+
     def ensure_directories(self) -> None:
         """Create all required storage directories on disk."""
         for directory in (
@@ -131,13 +159,3 @@ class Settings:
             self.lake_dir / "dim_items",
         ):
             directory.mkdir(parents=True, exist_ok=True)
-
-
-def _default_duckdb_ext_dir() -> Path | None:
-    env_dir = os.environ.get("DUCKDB_EXTENSION_DIR")
-    if env_dir:
-        return Path(env_dir)
-    local_ext = PROJECT_ROOT / ".duckdb_extensions"
-    if local_ext.exists():
-        return local_ext
-    return None

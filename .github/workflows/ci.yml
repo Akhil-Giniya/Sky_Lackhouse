@@ -20,18 +20,22 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install locked dependencies
+      - name: Install locked runtime & dev/test dependencies in clean env
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements-lock.txt
-          python -m pip install -e '.[test]' --no-deps
+          python -m pip install -r requirements-dev-lock.txt
+          python -m pip install -e . --no-deps --no-build-isolation
           python -m pip check
 
-      - name: Run full test suite (migrations, variant v2, pollers, compaction crash recovery)
+      - name: Run Ruff lint
+        run: ruff check collector scripts tests
+
+      - name: Run full test suite
         run: pytest -q
 
-      - name: Smoke check DB initialization and verification
+      - name: Verify console entrypoint & DB/health smoke checks
         run: |
+          skyblock-collector --help > /dev/null
           python scripts/db_init.py --data-dir /tmp/ci-lakehouse --migrate
           python scripts/db_init.py --data-dir /tmp/ci-lakehouse --status
           python scripts/verify_lakehouse.py --data-dir /tmp/ci-lakehouse
@@ -40,4 +44,3 @@ jobs:
         run: |
           git ls-files | grep -Ev '^(\.venv/|data/|backups/|\.env$|\.duckdb_extensions/|__pycache__/|\.pytest_cache/)' > /dev/null
           ! git ls-files | grep -E '(\.db$|\.db-wal$|\.db-shm$|\.parquet$|\.pyc$)'
-
