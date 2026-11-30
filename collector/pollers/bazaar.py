@@ -50,47 +50,52 @@ class BazaarPoller:
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["bazaar"]
 
     async def poll_once(self) -> int:
-        now_ts = int(time.time())
+        started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
                 self.endpoint_url, stream_name=self.stream_name
             )
         except HttpFetchError as exc:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                exc.status,
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status=exc.status,
+                http_status=exc.http_status,
                 latency_ms=exc.latency_ms,
-                rows_written=0,
-                error_msg=exc.message,
+                error_category=exc.error_category,
+                error_message=exc.message,
             )
             return 0
 
-        if not payload.get("success", False):
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "ERROR",
+        if not payload.get("success", False) or not isinstance(payload.get("products"), dict):
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="ERROR",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
-                error_msg=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="INVALID_SCHEMA",
+                error_message=f"Invalid bazaar response: {payload.get('cause', 'bad schema')}",
             )
             return 0
 
         last_updated_ms = int(payload.get("lastUpdated") or 0)
         prev_ms, _ = self.catalog.get_stream_state(self.stream_name)
         if last_updated_ms and prev_ms == last_updated_ms:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "SKIPPED_CACHED",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="SKIPPED_CACHED",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
             )
             return 0
 
-        products: dict[str, dict[str, Any]] = payload.get("products") or {}
-        tick_ts = last_updated_ms // 1000 if last_updated_ms else now_ts
+        products: dict[str, dict[str, Any]] = payload["products"]
+        tick_ts = last_updated_ms // 1000 if last_updated_ms else started_ts
         item_keys = self.catalog.ensure_items(products.keys(), source="BZ", now_ts=tick_ts)
 
         rows: list[tuple[Any, ...]] = []
@@ -130,18 +135,22 @@ class BazaarPoller:
                 rows,
             )
 
+        finished_ts = int(time.time())
         self.catalog.set_stream_state(
             self.stream_name,
             last_updated_ms=last_updated_ms or None,
             payload_hash=None,
-            updated_ts=now_ts,
+            updated_ts=finished_ts,
         )
-        self.catalog.record_heartbeat(
-            now_ts,
-            self.stream_name,
-            "OK",
+        self.catalog.record_run(
+            stream_name=self.stream_name,
+            started_ts=started_ts,
+            finished_ts=finished_ts,
+            status="OK",
+            http_status=200,
             latency_ms=latency_ms,
-            rows_written=len(rows),
+            records_received=len(products),
+            records_decoded=len(rows),
+            rows_inserted=len(rows),
         )
         return len(rows)
-

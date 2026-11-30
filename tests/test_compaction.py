@@ -1,30 +1,39 @@
-"""End-to-end tests for DuckDB nightly Parquet compaction, verification, and SQLite pruning."""
+"""Tests for crash-safe staged Parquet compaction, compare-and-delete, and locking."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
 import duckdb
+import pytest
 
 from collector.catalog import CatalogManager
+from collector.compaction import (
+    CompactionLockError,
+    audit_parquet_duplicates,
+    compact_completed_days,
+)
 from collector.db import connect_sqlite, init_databases, write_tx
-from scripts.compact_to_parquet import compact_completed_days
-from scripts.verify_lakehouse import verify_lakehouse
+from collector.nbt_normalizer import VARIANT_SCHEMA_VERSION
 
 
 def _ts(dt_str: str) -> int:
-    return int(datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    return int(
+        datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+    )
 
 
-def test_nightly_compaction_and_pruning(tmp_settings) -> None:
-    init_databases(tmp_settings)
-    cat_conn = connect_sqlite(tmp_settings.catalog_db_path)
-    hot_conn = connect_sqlite(tmp_settings.hot_db_path)
-
+def _seed_sample_data(settings) -> dict[str, int]:
+    init_databases(settings)
+    cat_conn = connect_sqlite(settings.catalog_db_path)
+    hot_conn = connect_sqlite(settings.hot_db_path)
     try:
-        catalog = CatalogManager(cat_conn, tmp_settings)
-        keys = catalog.ensure_items(["ENCHANTED_DIAMOND", "HYPERION"], "BOTH", _ts("2026-11-28 01:00:00"))
-
+        catalog = CatalogManager(cat_conn, settings)
+        keys = catalog.ensure_items(
+            ["ENCHANTED_DIAMOND", "HYPERION"], "BOTH", _ts("2026-11-28 01:00:00")
+        )
         d28 = _ts("2026-11-28 12:00:00")
         d29 = _ts("2026-11-29 18:30:00")
         d30 = _ts("2026-11-30 05:00:00")
@@ -47,13 +56,15 @@ def test_nightly_compaction_and_pruning(tmp_settings) -> None:
             hot_conn.executemany(
                 """
                 INSERT INTO ah_sales (
-                    auction_id, ended_ts, item_key, variant_hash, is_bin, price
-                ) VALUES (?, ?, ?, 123456789, 1, 1500000000)
+                    auction_id, ended_ts, item_key, variant_hash,
+                    variant_schema_version, variant_fingerprint, variant_payload_json,
+                    is_bin, price, hot_potato_count, art_of_war_count
+                ) VALUES (?, ?, ?, 123456789, ?, 'fp_test', '{}', 1, 1500000000, 10, 1)
                 """,
                 [
-                    ("auc_28", d28, keys["HYPERION"]),
-                    ("auc_29", d29, keys["HYPERION"]),
-                    ("auc_30", d30, keys["HYPERION"]),
+                    ("auc_28", d28, keys["HYPERION"], VARIANT_SCHEMA_VERSION),
+                    ("auc_29", d29, keys["HYPERION"], VARIANT_SCHEMA_VERSION),
+                    ("auc_30", d30, keys["HYPERION"], VARIANT_SCHEMA_VERSION),
                 ],
             )
             hot_conn.execute(
@@ -82,60 +93,169 @@ def test_nightly_compaction_and_pruning(tmp_settings) -> None:
                 """,
                 (d29,),
             )
+        return keys
     finally:
         cat_conn.close()
         hot_conn.close()
 
-    cutoff = _ts("2026-11-30 00:00:00")
-    result = compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff)
-    assert result["total_rows_compacted"] == 7
-    assert result["wal_checkpointed"] is True
 
-    # Verify Parquet files & Zstd compression via DuckDB
-    bz_glob = (tmp_settings.lake_dir / "bz_ticks" / "**" / "*.parquet").as_posix()
+def test_normal_compaction_late_row_and_compare_and_delete(tmp_settings) -> None:
+    keys = _seed_sample_data(tmp_settings)
+    cutoff = _ts("2026-11-30 00:00:00")
+    res = compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff)
+    assert res["total_rows_compacted"] == 7
+    assert res["wal_checkpoint_result"] is not None
+
+    # Verify today's rows stayed intact and completed days are CLEANED
+    hot = connect_sqlite(tmp_settings.hot_db_path)
+    try:
+        assert hot.execute("SELECT COUNT(*) FROM bz_ticks").fetchone()[0] == 1
+        assert hot.execute("SELECT COUNT(*) FROM ah_sales").fetchone()[0] == 1
+        assert hot.execute("SELECT COUNT(*) FROM ah_supply_snapshots").fetchone()[0] == 0
+        assert (
+            hot.execute(
+                "SELECT COUNT(*) FROM compaction_batches WHERE status != 'CLEANED'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        hot.close()
+
+    # Check Zstd Parquet schema preserves v2 ah_sales columns
+    ah_glob = (tmp_settings.lake_dir / "ah_sales" / "**" / "*.parquet").as_posix()
     duck = duckdb.connect(":memory:")
     try:
-        rows = duck.execute(
-            f"SELECT dt, COUNT(*) FROM read_parquet('{bz_glob}', hive_partitioning=true) GROUP BY dt ORDER BY dt"
-        ).fetchall()
-        assert [(str(r[0]), r[1]) for r in rows] == [("2026-11-28", 1), ("2026-11-29", 1)]
+        cols = {
+            r[0]
+            for r in duck.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{ah_glob}', hive_partitioning=true)"
+            ).fetchall()
+        }
+        assert {"variant_schema_version", "variant_fingerprint", "hot_potato_count", "art_of_war_count"} <= cols
         comp = duck.execute(
-            f"SELECT DISTINCT compression FROM parquet_metadata('{bz_glob}')"
+            f"SELECT DISTINCT compression FROM parquet_metadata('{ah_glob}')"
         ).fetchall()
         assert [c[0] for c in comp] == ["ZSTD"]
     finally:
         duck.close()
 
-    # Verify today's (2026-11-30) rows stayed in hot_buffer.db and older rows were pruned
-    hot_check = connect_sqlite(tmp_settings.hot_db_path)
+    # Late-arriving row on 2026-11-29 compacts into a separate batch without duplicating old rows
+    hot = connect_sqlite(tmp_settings.hot_db_path)
     try:
-        assert hot_check.execute("SELECT COUNT(*) FROM bz_ticks").fetchone()[0] == 1
-        assert hot_check.execute("SELECT COUNT(*) FROM ah_sales").fetchone()[0] == 1
-        assert hot_check.execute("SELECT COUNT(*) FROM ah_supply_snapshots").fetchone()[0] == 0
-    finally:
-        hot_check.close()
-
-    # Late-arriving row on 2026-11-29 creates part-001.parquet without overwriting part-000.parquet
-    hot_late = connect_sqlite(tmp_settings.hot_db_path)
-    try:
-        with write_tx(hot_late):
-            hot_late.execute(
+        with write_tx(hot):
+            hot.execute(
                 """
                 INSERT INTO ah_sales (
-                    auction_id, ended_ts, item_key, variant_hash, is_bin, price
-                ) VALUES ('auc_29_late', ?, 2, 999, 1, 1600000000)
+                    auction_id, ended_ts, item_key, variant_hash,
+                    variant_schema_version, variant_fingerprint, is_bin, price
+                ) VALUES ('auc_29_late', ?, ?, 999, 2, 'fp_late', 1, 1600000000)
                 """,
-                (_ts("2026-11-29 23:59:00"),),
+                (_ts("2026-11-29 23:59:00"), keys["HYPERION"]),
             )
     finally:
-        hot_late.close()
+        hot.close()
 
-    result2 = compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff)
-    assert result2["total_rows_compacted"] == 1
-    assert (tmp_settings.lake_dir / "ah_sales" / "dt=2026-11-29" / "part-000.parquet").exists()
-    assert (tmp_settings.lake_dir / "ah_sales" / "dt=2026-11-29" / "part-001.parquet").exists()
+    res2 = compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff)
+    assert res2["total_rows_compacted"] == 1
+    dup_audit = audit_parquet_duplicates(tmp_settings)
+    assert all(v["duplicates"] == 0 for v in dup_audit.values())
+    assert dup_audit["ah_sales"]["total_rows"] == 3
 
-    summary = verify_lakehouse(tmp_settings)
-    assert summary["parquet_tables"]["ah_sales"]["rows"] == 3
-    assert summary["parquet_tables"]["dim_items"]["rows"] == 2
 
+@pytest.mark.parametrize(
+    "crash_stage",
+    [
+        "AFTER_STAGING",
+        "DURING_TEMP_WRITE",
+        "AFTER_RENAME",
+        "AFTER_VERIFY",
+        "DURING_DELETE",
+        "AFTER_DELETE",
+    ],
+)
+def test_compaction_crash_recovery_at_every_stage(tmp_settings, crash_stage: str) -> None:
+    _seed_sample_data(tmp_settings)
+    cutoff = _ts("2026-11-30 00:00:00")
+
+    crashed_once = False
+
+    def hook(stage: str) -> None:
+        nonlocal crashed_once
+        if stage == crash_stage and not crashed_once:
+            crashed_once = True
+            raise RuntimeError(f"Simulated crash at {stage}")
+
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff, fault_hook=hook)
+
+    # Recovery run without fault hook completes cleanly with ZERO duplicate rows
+    compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff)
+
+    dup_audit = audit_parquet_duplicates(tmp_settings)
+    assert dup_audit["bz_ticks"]["total_rows"] == 2
+    assert dup_audit["ah_sales"]["total_rows"] == 2
+    assert dup_audit["ah_supply_snapshots"]["total_rows"] == 1
+    assert dup_audit["event_mayor_states"]["total_rows"] == 1
+    assert dup_audit["event_external"]["total_rows"] == 1
+    assert all(v["duplicates"] == 0 for v in dup_audit.values())
+
+    hot = connect_sqlite(tmp_settings.hot_db_path)
+    try:
+        assert hot.execute("SELECT COUNT(*) FROM bz_ticks").fetchone()[0] == 1
+        assert hot.execute("SELECT COUNT(*) FROM ah_sales").fetchone()[0] == 1
+        assert (
+            hot.execute(
+                "SELECT COUNT(*) FROM compaction_batches WHERE status != 'CLEANED'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        hot.close()
+
+
+def test_compare_and_delete_preserves_modified_source_row(tmp_settings) -> None:
+    keys = _seed_sample_data(tmp_settings)
+    cutoff = _ts("2026-11-30 00:00:00")
+
+    # Simulate a live row modification occurring right after STAGING (during AFTER_STAGING hook)
+    modified = False
+
+    def modify_after_staging(stage: str) -> None:
+        nonlocal modified
+        if stage == "AFTER_STAGING" and not modified:
+            modified = True
+            conn = connect_sqlite(tmp_settings.hot_db_path)
+            try:
+                with write_tx(conn):
+                    conn.execute(
+                        "UPDATE bz_ticks SET buy_price = 999.0 WHERE ts = ? AND item_key = ?",
+                        (_ts("2026-11-28 12:00:00"), keys["ENCHANTED_DIAMOND"]),
+                    )
+            finally:
+                conn.close()
+
+    compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff, fault_hook=modify_after_staging)
+
+    # Because buy_price changed from 100.0 -> 999.0 after staging, compare-and-delete MUST preserve it!
+    hot = connect_sqlite(tmp_settings.hot_db_path)
+    try:
+        preserved = hot.execute(
+            "SELECT buy_price FROM bz_ticks WHERE ts = ? AND item_key = ?",
+            (_ts("2026-11-28 12:00:00"), keys["ENCHANTED_DIAMOND"]),
+        ).fetchone()
+        assert preserved is not None
+        assert preserved["buy_price"] == 999.0
+    finally:
+        hot.close()
+
+
+def test_concurrent_compaction_lock_prevents_overlap(tmp_settings) -> None:
+    _seed_sample_data(tmp_settings)
+    cutoff = _ts("2026-11-30 00:00:00")
+
+    def try_overlap(stage: str) -> None:
+        if stage == "AFTER_STAGING":
+            with pytest.raises(CompactionLockError):
+                compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff)
+
+    compact_completed_days(tmp_settings, cutoff_utc_ts=cutoff, fault_hook=try_overlap)

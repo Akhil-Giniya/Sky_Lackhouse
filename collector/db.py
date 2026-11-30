@@ -1,4 +1,4 @@
-"""SQLite database initialization, WAL pragmas, and transaction helpers."""
+"""SQLite database initialization, WAL pragmas, migrations, and transaction helpers."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .config import Settings
+from .migrations import apply_migrations, get_migration_status
 
 WAL_PRAGMAS: tuple[str, ...] = (
     "PRAGMA journal_mode=WAL;",
@@ -15,137 +16,6 @@ WAL_PRAGMAS: tuple[str, ...] = (
     "PRAGMA busy_timeout=5000;",
     "PRAGMA cache_size=-32000;",
 )
-
-CATALOG_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS dim_items (
-    item_key       INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id        TEXT UNIQUE NOT NULL,
-    source         TEXT NOT NULL,
-    display_name   TEXT,
-    tier           TEXT,
-    category       TEXT,
-    npc_sell_price REAL,
-    first_seen_ts  INTEGER NOT NULL,
-    last_seen_ts   INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS dim_items_history (
-    version_id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_key       INTEGER NOT NULL,
-    item_id        TEXT NOT NULL,
-    display_name   TEXT,
-    tier           TEXT,
-    category       TEXT,
-    npc_sell_price REAL,
-    recorded_ts    INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_dim_items_history_item_key
-    ON dim_items_history (item_key, recorded_ts);
-
-CREATE TABLE IF NOT EXISTS stream_state (
-    stream_name     TEXT PRIMARY KEY,
-    last_updated_ms INTEGER,
-    payload_hash    TEXT,
-    updated_ts      INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS collector_heartbeats (
-    ts                 INTEGER NOT NULL,
-    stream_name        TEXT NOT NULL,
-    status             TEXT NOT NULL,
-    latency_ms         INTEGER,
-    rows_written       INTEGER DEFAULT 0,
-    error_msg          TEXT,
-    PRIMARY KEY (ts, stream_name)
-);
-
-CREATE INDEX IF NOT EXISTS idx_heartbeats_stream_ts
-    ON collector_heartbeats (stream_name, ts);
-"""
-
-HOT_BUFFER_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS bz_ticks (
-    ts                 INTEGER NOT NULL,
-    item_key           INTEGER NOT NULL,
-    buy_price          REAL,
-    sell_price         REAL,
-    buy_volume         INTEGER,
-    sell_volume        INTEGER,
-    buy_moving_week    INTEGER,
-    sell_moving_week   INTEGER,
-    buy_orders         INTEGER,
-    sell_orders        INTEGER,
-    top5_buy_vol       INTEGER,
-    top5_sell_vol      INTEGER,
-    top5_buy_vwap      REAL,
-    top5_sell_vwap     REAL,
-    PRIMARY KEY (ts, item_key)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS ah_sales (
-    auction_id         TEXT PRIMARY KEY,
-    ended_ts           INTEGER NOT NULL,
-    item_key           INTEGER NOT NULL,
-    variant_hash       INTEGER NOT NULL,
-    is_bin             INTEGER NOT NULL,
-    price              INTEGER NOT NULL,
-    item_count         INTEGER NOT NULL DEFAULT 1,
-    recomb             INTEGER NOT NULL DEFAULT 0,
-    stars              INTEGER NOT NULL DEFAULT 0,
-    pet_level          INTEGER,
-    reforge            TEXT,
-    skin               TEXT,
-    enchants_json      TEXT,
-    attributes_json    TEXT,
-    gems_json          TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_ah_sales_ended_ts
-    ON ah_sales (ended_ts);
-
-CREATE INDEX IF NOT EXISTS idx_ah_sales_item_variant
-    ON ah_sales (item_key, variant_hash, ended_ts);
-
-CREATE TABLE IF NOT EXISTS ah_supply_snapshots (
-    ts                 INTEGER NOT NULL,
-    item_key           INTEGER NOT NULL,
-    bin_count          INTEGER NOT NULL,
-    bid_count          INTEGER NOT NULL,
-    lbin_1             INTEGER,
-    lbin_2             INTEGER,
-    lbin_3             INTEGER,
-    median_bin         INTEGER,
-    clean_lbin_1       INTEGER,
-    PRIMARY KEY (ts, item_key)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS event_mayor_states (
-    ts                 INTEGER NOT NULL,
-    sb_year            INTEGER NOT NULL,
-    mayor_name         TEXT NOT NULL,
-    mayor_perks_json   TEXT NOT NULL,
-    minister_name      TEXT,
-    minister_perk      TEXT,
-    election_open      INTEGER NOT NULL,
-    candidates_json    TEXT,
-    payload_hash       TEXT NOT NULL,
-    PRIMARY KEY (ts)
-);
-
-CREATE TABLE IF NOT EXISTS event_external (
-    event_id           TEXT PRIMARY KEY,
-    detected_ts        INTEGER NOT NULL,
-    event_start_ts     INTEGER,
-    event_end_ts       INTEGER,
-    event_type         TEXT NOT NULL,
-    title              TEXT NOT NULL,
-    metadata_json      TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_event_external_detected_ts
-    ON event_external (detected_ts);
-"""
 
 
 def connect_sqlite(db_path: Path) -> sqlite3.Connection:
@@ -191,21 +61,31 @@ def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
-def init_databases(settings: Settings) -> dict[str, dict[str, object]]:
-    """Create storage directories, initialize both SQLite DBs, and verify pragmas."""
+def init_databases(
+    settings: Settings, *, apply_pending_migrations: bool = True
+) -> dict[str, dict[str, object]]:
+    """Create storage directories, initialize/migrate both SQLite DBs, and verify pragmas."""
     settings.ensure_directories()
 
     catalog_conn = connect_sqlite(settings.catalog_db_path)
     try:
-        catalog_conn.executescript(CATALOG_SCHEMA_SQL)
+        cat_applied = (
+            apply_migrations(catalog_conn, "catalog") if apply_pending_migrations else []
+        )
+        cat_status = get_migration_status(catalog_conn, "catalog")
         catalog_pragmas = read_pragmas(catalog_conn)
+        catalog_pragmas["schema_version"] = cat_status.current_version
+        catalog_pragmas["applied_now"] = [f"{v}:{n}" for v, n in cat_applied]
     finally:
         catalog_conn.close()
 
     hot_conn = connect_sqlite(settings.hot_db_path)
     try:
-        hot_conn.executescript(HOT_BUFFER_SCHEMA_SQL)
+        hot_applied = apply_migrations(hot_conn, "hot") if apply_pending_migrations else []
+        hot_status = get_migration_status(hot_conn, "hot")
         hot_pragmas = read_pragmas(hot_conn)
+        hot_pragmas["schema_version"] = hot_status.current_version
+        hot_pragmas["applied_now"] = [f"{v}:{n}" for v, n in hot_applied]
     finally:
         hot_conn.close()
 
@@ -213,4 +93,3 @@ def init_databases(settings: Settings) -> dict[str, dict[str, object]]:
         "catalog": catalog_pragmas,
         "hot": hot_pragmas,
     }
-

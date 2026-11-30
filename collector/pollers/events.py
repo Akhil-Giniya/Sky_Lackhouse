@@ -38,30 +38,34 @@ class ElectionPoller:
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["election"]
 
     async def poll_once(self) -> int:
-        now_ts = int(time.time())
+        started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
                 self.endpoint_url, stream_name=self.stream_name
             )
         except HttpFetchError as exc:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                exc.status,
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status=exc.status,
+                http_status=exc.http_status,
                 latency_ms=exc.latency_ms,
-                rows_written=0,
-                error_msg=exc.message,
+                error_category=exc.error_category,
+                error_message=exc.message,
             )
             return 0
 
         if not payload.get("success", False):
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "ERROR",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="ERROR",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
-                error_msg=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="API_SUCCESS_FALSE",
+                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
             )
             return 0
 
@@ -72,12 +76,13 @@ class ElectionPoller:
 
         _, prev_hash = self.catalog.get_stream_state(self.stream_name)
         if prev_hash == payload_hash:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "SKIPPED_CACHED",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="SKIPPED_CACHED",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
             )
             return 0
 
@@ -85,7 +90,7 @@ class ElectionPoller:
         sb_year = int(
             (current or {}).get("year")
             or election_info.get("year")
-            or skyblock_date_at(now_ts).year
+            or skyblock_date_at(started_ts).year
         )
         mayor_name = str(mayor.get("name") or "UNKNOWN")
         mayor_perks = [
@@ -119,7 +124,7 @@ class ElectionPoller:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    now_ts,
+                    started_ts,
                     sb_year,
                     mayor_name,
                     orjson.dumps(mayor_perks).decode("utf-8"),
@@ -131,18 +136,23 @@ class ElectionPoller:
                 ),
             )
 
+        finished_ts = int(time.time())
         self.catalog.set_stream_state(
             self.stream_name,
             last_updated_ms=None,
             payload_hash=payload_hash,
-            updated_ts=now_ts,
+            updated_ts=finished_ts,
         )
-        self.catalog.record_heartbeat(
-            now_ts,
-            self.stream_name,
-            "OK",
+        self.catalog.record_run(
+            stream_name=self.stream_name,
+            started_ts=started_ts,
+            finished_ts=finished_ts,
+            status="OK",
+            http_status=200,
             latency_ms=latency_ms,
-            rows_written=1,
+            records_received=1,
+            records_decoded=1,
+            rows_inserted=1,
         )
         return 1
 
@@ -165,30 +175,34 @@ class FireSalesPoller:
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["firesales"]
 
     async def poll_once(self) -> int:
-        now_ts = int(time.time())
+        started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
                 self.endpoint_url, stream_name=self.stream_name
             )
         except HttpFetchError as exc:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                exc.status,
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status=exc.status,
+                http_status=exc.http_status,
                 latency_ms=exc.latency_ms,
-                rows_written=0,
-                error_msg=exc.message,
+                error_category=exc.error_category,
+                error_message=exc.message,
             )
             return 0
 
         if not payload.get("success", False):
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "ERROR",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="ERROR",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
-                error_msg=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="API_SUCCESS_FALSE",
+                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
             )
             return 0
 
@@ -196,12 +210,14 @@ class FireSalesPoller:
         payload_hash = _canonical_hash(sales)
         _, prev_hash = self.catalog.get_stream_state(self.stream_name)
         if prev_hash == payload_hash:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "SKIPPED_CACHED",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="SKIPPED_CACHED",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
+                records_received=len(sales),
             )
             return 0
 
@@ -217,7 +233,7 @@ class FireSalesPoller:
             rows.append(
                 (
                     event_id,
-                    now_ts,
+                    started_ts,
                     start_ts,
                     end_ts,
                     "FIRESALE",
@@ -229,7 +245,8 @@ class FireSalesPoller:
         written = 0
         if rows:
             with write_tx(self.hot_conn):
-                cur = self.hot_conn.executemany(
+                before = self.hot_conn.total_changes
+                self.hot_conn.executemany(
                     """
                     INSERT OR IGNORE INTO event_external (
                         event_id, detected_ts, event_start_ts, event_end_ts,
@@ -238,20 +255,26 @@ class FireSalesPoller:
                     """,
                     rows,
                 )
-                written = cur.rowcount if cur.rowcount >= 0 else len(rows)
+                written = self.hot_conn.total_changes - before
 
+        finished_ts = int(time.time())
         self.catalog.set_stream_state(
             self.stream_name,
             last_updated_ms=None,
             payload_hash=payload_hash,
-            updated_ts=now_ts,
+            updated_ts=finished_ts,
         )
-        self.catalog.record_heartbeat(
-            now_ts,
-            self.stream_name,
-            "OK",
+        self.catalog.record_run(
+            stream_name=self.stream_name,
+            started_ts=started_ts,
+            finished_ts=finished_ts,
+            status="OK",
+            http_status=200,
             latency_ms=latency_ms,
-            rows_written=written,
+            records_received=len(sales),
+            records_decoded=len(rows),
+            rows_inserted=written,
+            rows_ignored_duplicate=len(rows) - written,
         )
         return written
 
@@ -274,7 +297,7 @@ class NewsPoller:
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["news"]
 
     async def poll_once(self) -> int:
-        now_ts = int(time.time())
+        started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
                 self.endpoint_url,
@@ -282,24 +305,28 @@ class NewsPoller:
                 stream_name=self.stream_name,
             )
         except HttpFetchError as exc:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                exc.status,
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status=exc.status,
+                http_status=exc.http_status,
                 latency_ms=exc.latency_ms,
-                rows_written=0,
-                error_msg=exc.message,
+                error_category=exc.error_category,
+                error_message=exc.message,
             )
             return 0
 
         if not payload.get("success", False):
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "ERROR",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="ERROR",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
-                error_msg=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="API_SUCCESS_FALSE",
+                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
             )
             return 0
 
@@ -313,7 +340,7 @@ class NewsPoller:
             rows.append(
                 (
                     event_id,
-                    now_ts,
+                    started_ts,
                     None,
                     None,
                     "NEWS",
@@ -337,12 +364,17 @@ class NewsPoller:
                 )
                 written = self.hot_conn.total_changes - before
 
-        self.catalog.record_heartbeat(
-            now_ts,
-            self.stream_name,
-            "OK" if written > 0 else "SKIPPED_CACHED",
+        self.catalog.record_run(
+            stream_name=self.stream_name,
+            started_ts=started_ts,
+            finished_ts=int(time.time()),
+            status="OK" if written > 0 else "SKIPPED_CACHED",
+            http_status=200,
             latency_ms=latency_ms,
-            rows_written=written,
+            records_received=len(items),
+            records_decoded=len(rows),
+            rows_inserted=written,
+            rows_ignored_duplicate=len(rows) - written,
         )
         return written
 
@@ -365,30 +397,34 @@ class BingoPoller:
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["bingo"]
 
     async def poll_once(self) -> int:
-        now_ts = int(time.time())
+        started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
                 self.endpoint_url, stream_name=self.stream_name
             )
         except HttpFetchError as exc:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                exc.status,
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status=exc.status,
+                http_status=exc.http_status,
                 latency_ms=exc.latency_ms,
-                rows_written=0,
-                error_msg=exc.message,
+                error_category=exc.error_category,
+                error_message=exc.message,
             )
             return 0
 
         if not payload.get("success", False):
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "ERROR",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="ERROR",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
-                error_msg=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="API_SUCCESS_FALSE",
+                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
             )
             return 0
 
@@ -403,12 +439,13 @@ class BingoPoller:
         payload_hash = _canonical_hash(state_obj)
         _, prev_hash = self.catalog.get_stream_state(self.stream_name)
         if prev_hash == payload_hash:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "SKIPPED_CACHED",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="SKIPPED_CACHED",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
             )
             return 0
 
@@ -423,6 +460,7 @@ class BingoPoller:
         }
 
         with write_tx(self.hot_conn):
+            before = self.hot_conn.total_changes
             self.hot_conn.execute(
                 """
                 INSERT OR IGNORE INTO event_external (
@@ -432,7 +470,7 @@ class BingoPoller:
                 """,
                 (
                     event_id,
-                    now_ts,
+                    started_ts,
                     start_ms // 1000 if start_ms else None,
                     end_ms // 1000 if end_ms else None,
                     "BINGO",
@@ -440,21 +478,28 @@ class BingoPoller:
                     orjson.dumps(metadata, option=orjson.OPT_SORT_KEYS).decode("utf-8"),
                 ),
             )
+            written = self.hot_conn.total_changes - before
 
+        finished_ts = int(time.time())
         self.catalog.set_stream_state(
             self.stream_name,
             last_updated_ms=None,
             payload_hash=payload_hash,
-            updated_ts=now_ts,
+            updated_ts=finished_ts,
         )
-        self.catalog.record_heartbeat(
-            now_ts,
-            self.stream_name,
-            "OK",
+        self.catalog.record_run(
+            stream_name=self.stream_name,
+            started_ts=started_ts,
+            finished_ts=finished_ts,
+            status="OK",
+            http_status=200,
             latency_ms=latency_ms,
-            rows_written=1,
+            records_received=1,
+            records_decoded=1,
+            rows_inserted=written,
+            rows_ignored_duplicate=1 - written,
         )
-        return 1
+        return written
 
 
 class ItemsCatalogPoller:
@@ -473,59 +518,71 @@ class ItemsCatalogPoller:
         self.endpoint_url = endpoint_url or HYPIXEL_ENDPOINTS["items"]
 
     async def poll_once(self) -> int:
-        now_ts = int(time.time())
+        started_ts = int(time.time())
         try:
             payload, latency_ms = await self.http.fetch_json(
                 self.endpoint_url, stream_name=self.stream_name
             )
         except HttpFetchError as exc:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                exc.status,
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status=exc.status,
+                http_status=exc.http_status,
                 latency_ms=exc.latency_ms,
-                rows_written=0,
-                error_msg=exc.message,
+                error_category=exc.error_category,
+                error_message=exc.message,
             )
             return 0
 
         if not payload.get("success", False):
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "ERROR",
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="ERROR",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
-                error_msg=f"API success=false: {payload.get('cause', 'unknown')}",
+                error_category="API_SUCCESS_FALSE",
+                error_message=f"API success=false: {payload.get('cause', 'unknown')}",
             )
             return 0
 
         last_updated_ms = int(payload.get("lastUpdated") or 0)
         prev_ms, _ = self.catalog.get_stream_state(self.stream_name)
         if last_updated_ms and prev_ms == last_updated_ms:
-            self.catalog.record_heartbeat(
-                now_ts,
-                self.stream_name,
-                "SKIPPED_CACHED",
+            # Repair dirty Parquet mirror even on cached item responses
+            self.catalog.sync_parquet_mirror_if_dirty()
+            self.catalog.record_run(
+                stream_name=self.stream_name,
+                started_ts=started_ts,
+                finished_ts=int(time.time()),
+                status="SKIPPED_CACHED",
+                http_status=200,
                 latency_ms=latency_ms,
-                rows_written=0,
             )
             return 0
 
         items: list[dict[str, Any]] = payload.get("items") or []
-        versioned = self.catalog.sync_resource_items(items, now_ts=now_ts)
+        versioned = self.catalog.sync_resource_items(items, now_ts=started_ts)
+        finished_ts = int(time.time())
         self.catalog.set_stream_state(
             self.stream_name,
             last_updated_ms=last_updated_ms or None,
             payload_hash=None,
-            updated_ts=now_ts,
+            updated_ts=finished_ts,
         )
-        self.catalog.record_heartbeat(
-            now_ts,
-            self.stream_name,
-            "OK",
+        self.catalog.record_run(
+            stream_name=self.stream_name,
+            started_ts=started_ts,
+            finished_ts=finished_ts,
+            status="OK",
+            http_status=200,
             latency_ms=latency_ms,
-            rows_written=versioned,
+            records_received=len(items),
+            records_decoded=len(items),
+            rows_inserted=versioned,
         )
         return versioned
 
@@ -574,12 +631,15 @@ class CalendarPoller:
                 )
                 written = self.hot_conn.total_changes - before
 
-        self.catalog.record_heartbeat(
-            ts,
-            self.stream_name,
-            "OK" if written > 0 else "SKIPPED_CACHED",
+        self.catalog.record_run(
+            stream_name=self.stream_name,
+            started_ts=ts,
+            finished_ts=ts,
+            status="OK" if written > 0 else "SKIPPED_CACHED",
             latency_ms=0,
-            rows_written=written,
+            records_received=len(events),
+            records_decoded=len(rows),
+            rows_inserted=written,
+            rows_ignored_duplicate=len(rows) - written,
         )
         return written
-

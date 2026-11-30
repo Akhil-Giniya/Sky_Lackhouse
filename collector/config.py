@@ -36,7 +36,7 @@ POLL_INTERVALS_SEC: dict[str, int] = {
 
 @dataclass(frozen=True)
 class Settings:
-    """Runtime paths, HTTP client tuning, and polling parameters."""
+    """Runtime paths, bounded HTTP/NBT limits, retention, and polling parameters."""
 
     project_root: Path = PROJECT_ROOT
     data_dir: Path = field(
@@ -50,12 +50,39 @@ class Settings:
     duckdb_extension_dir: Path | None = field(
         default_factory=lambda: _default_duckdb_ext_dir()
     )
+
+    # HTTP & rate limiting
     http_timeout_sec: float = 15.0
+    http_connect_timeout_sec: float = 5.0
+    http_read_timeout_sec: float = 12.0
+    http_max_response_bytes: int = 32 * 1024 * 1024
+    http_max_retry_after_sec: float = 60.0
+    http_global_max_concurrency: int = 8
     backoff_schedule_sec: tuple[float, ...] = (2.0, 4.0, 8.0, 30.0)
-    ah_active_max_concurrency: int = 6
-    ah_active_max_fail_ratio: float = 0.05
+
+    # Ended & Active AH policy
+    ah_ended_retry_budget_sec: float = 20.0
     ah_ended_dedup_ttl_sec: int = 300
+    ah_active_max_concurrency: int = 6
+    ah_active_max_pages: int = 250
+    ah_active_page_retries: int = 2
+    ah_active_sweep_deadline_sec: float = 120.0
+    ah_active_strict_nbt: bool = True
+
+    # NBT & dead-letter bounds
     nbt_worker_threads: int = 4
+    nbt_max_compressed_bytes: int = 512 * 1024
+    nbt_max_uncompressed_bytes: int = 4 * 1024 * 1024
+    dead_letter_max_file_bytes: int = 10 * 1024 * 1024
+    dead_letter_max_rotated_files: int = 5
+    dead_letter_retention_days: int = 30
+    dead_letter_inline_payload_max_bytes: int = 4096
+
+    # Compaction & observability
+    compaction_chunk_size: int = 10000
+    heartbeat_retention_days: int = 14
+    compaction_batch_retention_days: int = 30
+    stale_stream_grace_multiplier: float = 2.5
 
     @property
     def catalog_dir(self) -> Path:
@@ -85,6 +112,10 @@ class Settings:
     def nbt_dead_letter_path(self) -> Path:
         return self.dead_letter_dir / "nbt_errors.jsonl"
 
+    @property
+    def compaction_lock_path(self) -> Path:
+        return self.data_dir / "compaction.lock"
+
     def ensure_directories(self) -> None:
         """Create all required storage directories on disk."""
         for directory in (
@@ -110,4 +141,3 @@ def _default_duckdb_ext_dir() -> Path | None:
     if local_ext.exists():
         return local_ext
     return None
-

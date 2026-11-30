@@ -1,0 +1,2 @@
+"""Catalog migrations package."""
+
